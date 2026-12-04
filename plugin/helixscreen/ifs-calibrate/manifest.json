@@ -1,0 +1,44 @@
+{
+  "id": "ifs-calibrate",
+  "name": "IFS Calibration",
+  "version": "0.1.0",
+  "author": "Hunter Laux",
+  "description": "Calibrates Happy Hare's IFS gears against the extruder and measures the tube, with an animated step-by-step screen. Comes with the happy-hare Kiln OS plugin.",
+  "permissions": ["gcode"],
+  "memory_mb": 4,
+  "widgets": [
+    {
+      "id": "ifs-calibrate__tile",
+      "name": "IFS Calibration",
+      "icon": "tune",
+      "description": "Whether the IFS is calibrated; tap to calibrate",
+      "component": "ifs-calibrate__tile",
+      "colspan": 2,
+      "rowspan": 1
+    }
+  ],
+  "menu_items": [
+    {
+      "id": "calibrate_slot",
+      "menu": "filament_slot",
+      "label": "Calibrate slot",
+      "icon": "tune",
+      "handler": "calibrate_slot",
+      "check": "can_calibrate_slot"
+    }
+  ],
+  "settings": [
+    {
+      "key": "auto_open",
+      "type": "bool",
+      "label": "Show the calibration screen when one starts",
+      "default": true
+    },
+    {
+      "key": "open_now",
+      "type": "action",
+      "label": "Open calibration",
+      "callback": "ifs-calibrate__open"
+    }
+  ]
+}

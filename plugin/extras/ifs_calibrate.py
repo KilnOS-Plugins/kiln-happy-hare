@@ -1,0 +1,585 @@
+# IFS calibration for Happy Hare: each slot's gear against the extruder,
+# then the bowden length, then a synced check. Runs in the background like a
+# print; printer.ifs_calibrate is its status, for the console and the touch
+# screen's calibration screen (helixscreen/ifs-calibrate).
+#
+# WHAT IS MEASURED, AND WHY IT HOLDS
+#
+# The goal is that a synced gear step moves as much filament as an extruder
+# step, so the gear neither pushes extra filament into the tube nor drags it.
+# The extruder is the reference: it sets what goes through the nozzle, and
+# matching the gear to it is what sync needs, whether or not the extruder's
+# own rotation_distance is exact.
+#
+# Each slot has a magnet wheel the strand turns (the stall sensor, ifs:PC1,
+# PC3, PB13, PB15; a Happy Hare analog encoder). Its Hall reading goes through
+# one cycle per wheel turn, about 10.5 mm of filament. Counting pulses and
+# interpolating between them (what the encoder does) is good to a fraction of
+# a pulse at each end of a move: about 1 % over 100 mm, as large as the error
+# being corrected. So this doesn't count distance. It times the wheel: with
+# the strand moving at a constant speed v, the wheel turns at f = v / c,
+# c being the filament length per turn. Two runs at the same commanded speed
+# give
+#     f_gear / f_extruder = v_gear / v_extruder
+# with c cancelled. The period comes from the times the reading crosses the
+# middle of its swing going up, once per turn, interpolated between samples
+# and fitted over all the turns of the move (least squares), so it doesn't
+# depend on the waveform's shape, the thresholds, the start or end phase, the
+# report latency, or on the wheel being slightly eccentric (same point of
+# each turn).
+#
+# Assumptions, and how each is held or checked:
+# - The wheel turns with the strand without slipping, the same way in both
+#   runs. Both runs go the same way (forward) at the same speed (3 mm/s), so
+#   the wheel's drag is the same. Checked: the turns' periods must agree
+#   (cycle-to-cycle variation under MAX_CV), and with VALIDATE=1 the gear runs
+#   at three speeds, which must give the same mm per turn.
+# - The strand moves at the motor's speed where the wheel is. The run only
+#   counts turns in the middle of the move: a pre-move first takes up slack
+#   and lets the cam settle, the first and last crossing are dropped
+#   (acceleration). In steady state no filament accumulates between the motor
+#   and the wheel. Stretch from the tube's drag is about 0.1 % or less for PETG
+#   (E ~2 GPa, a few N on 2.4 mm2), below what is resolved.
+# - The extruder alone moves the strand when it pulls: Happy Hare releases
+#   the cam for an extruder-only move (the gear doesn't touch the strand).
+#   If it didn't, the extruder would fight the held gear and the ratio would
+#   be far off: refused (MIN_RATIO..MAX_RATIO). Pulling at 3 mm/s (about
+#   7 mm3/s through the nozzle) keeps the extruder well below slipping.
+# - The gear alone moves the loose strand after the unload (cut, parked at
+#   the gate): nothing downstream holds it.
+# - The wheel sees the strand in both runs: a run whose reading doesn't swing
+#   (MIN_SWING) or has too few turns is refused, never saved.
+# - Repeatable: the gear is timed GEAR_REPEATS times; they must agree within
+#   REPEAT_TOL, else nothing is saved.
+#
+# The ratio goes to MMU_CALIBRATE_GEAR (new = current * measured / length).
+# The wheel's mm per turn (v / f_extruder) is reported too: half of it is
+# the encoder_resolution the wheel really has.
+#
+# IFS_CALIBRATE [SLOTS=0,1,..] [LENGTH=100] [BOWDEN=1] [CHECK=1] [VALIDATE=0]
+# IFS_CALIBRATE ACTION=abort      stop after the command in progress
+# IFS_CALIBRATE ACTION=later      no reminder until the next restart
+# IFS_CALIBRATE ACTION=status     the last results in the console
+#
+# Until a calibration completes (variables.cfg ifs_hh_calibrated), each
+# Klipper start reminds the user: a console line, a Fluidd/Mainsail warning
+# and a prompt on the screen with a button that starts it.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+import logging
+import math
+import time
+
+ENCODER = 'mmu_encoder ifs_encoder_%d'
+CAL_VAR = 'ifs_hh_calibrated'
+GEAR_REPEATS = 3
+REPEAT_TOL = 0.005         # the gear's timings must agree within 0.5 %
+MIN_RATIO, MAX_RATIO = 0.90, 1.10
+MAX_CV = 0.05              # cycle-to-cycle variation of the wheel's period
+MIN_SWING = 0.05           # of full scale; the wheel swings ~0.3
+MIN_TURNS = 5              # fitted, after the first and last are dropped
+SPEED = 3.                 # mm/s, every timed run
+PRE_MOVE = 10.             # mm, before each timed run (slack, cam)
+VALIDATE_SPEEDS = (1.5, 6.)
+PROMPT_DELAY = 8.          # after ready: let the screen subscribe again
+# Kiln's purge temperatures by type (docs/setup-wizard.md, zoffset)
+MATERIAL_TEMPS = {'PLA': 220, 'PLA-CF': 220, 'SILK': 220, 'PETG': 240,
+                  'PETG-CF': 240, 'ABS': 250, 'ASA': 250, 'TPU': 230}
+FILAMENT_UNLOADED, FILAMENT_LOADED = 0, 10
+
+
+class Abort(Exception):
+    pass
+
+
+class MeasureError(Exception):
+    pass
+
+
+def _edge_crossing(edge, mid):
+    """Time a rising edge's samples [(t, v)] cross mid, by a line fit."""
+    if len(edge) < 3:
+        return None
+    n = len(edge)
+    tm = sum(t for t, _ in edge) / n
+    vm = sum(v for _, v in edge) / n
+    stt = sum((t - tm) ** 2 for t, _ in edge)
+    stv = sum((t - tm) * (v - vm) for t, v in edge)
+    if stt <= 0. or stv <= 0.:
+        return None
+    slope = stv / stt
+    return tm + (mid - vm) / slope
+
+
+def wheel_period(samples, noise=0.002):
+    """The wheel's period (s per turn) from raw samples [(time, value)].
+    Returns a dict: period, turns, cv, swing; raises MeasureError."""
+    if len(samples) < 20:
+        raise MeasureError("too few samples (%d)" % (len(samples),))
+    values = [v for _, v in samples]
+    lo, hi = min(values), max(values)
+    swing = hi - lo
+    if swing < MIN_SWING:
+        raise MeasureError("the wheel didn't turn (reading swing %.3f)"
+                           % (swing,))
+    mid = (hi + lo) / 2.
+    band = max(4. * noise, 0.1 * swing)
+    # Each rising edge through the middle: the samples on it within the
+    # middle half of the swing, fitted with a line (about 30 at 3 mm/s, so
+    # noise averages out); the crossing is where the line meets the middle.
+    # The edge has the same shape every turn, so any bias of the fit is the
+    # same each turn and cancels in the period.
+    near = swing / 4.
+    crossings = []
+    armed = False
+    edge = []
+    for t, v in samples:
+        if v < mid - band:
+            armed = True
+            edge = []
+        if not armed:
+            continue
+        if abs(v - mid) <= near:
+            edge.append((t, v))
+        elif v > mid + near:
+            crossing = _edge_crossing(edge, mid)
+            if crossing is not None:
+                crossings.append(crossing)
+            armed = False
+            edge = []
+    # The first and last turn may be in the acceleration
+    crossings = crossings[1:-1]
+    if len(crossings) < MIN_TURNS + 1:
+        raise MeasureError("only %d full turns timed" % (
+            max(len(crossings) - 1, 0),))
+    # Least squares: crossing time against turn number
+    n = len(crossings)
+    xm = (n - 1) / 2.
+    tm = sum(crossings) / n
+    sxx = sum((i - xm) ** 2 for i in range(n))
+    period = sum((i - xm) * (c - tm) for i, c in enumerate(crossings)) / sxx
+    diffs = [b - a for a, b in zip(crossings, crossings[1:])]
+    mean = sum(diffs) / len(diffs)
+    cv = math.sqrt(sum((d - mean) ** 2 for d in diffs) / len(diffs)) / mean
+    return {'period': period, 'turns': n - 1, 'cv': cv, 'swing': swing}
+
+
+class IfsCalibrate:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.gcode = self.printer.lookup_object('gcode')
+        self.length = config.getfloat('length', 100., minval=60., maxval=300.)
+        self.remind = config.getboolean('remind', True)
+        self.state = 'idle'
+        self.phase = 'idle'
+        self.slot = -1
+        self.message = ''
+        self.progress = 0.
+        self.results = {}
+        self.check = None
+        self.slots = []
+        self.abort = False
+        self.snoozed = False
+        self.work = None
+        self.do_bowden = self.do_check = 1
+        self.validate = 0
+        self.gcode.register_command('IFS_CALIBRATE', self.cmd_IFS_CALIBRATE,
+                                    desc=self.cmd_IFS_CALIBRATE_help)
+        self.printer.register_event_handler('klippy:ready', self._ready)
+
+    # Calibrated?
+    def _variables(self):
+        sv = self.printer.lookup_object('save_variables', None)
+        return sv.allVariables if sv is not None else {}
+
+    def calibrated_on(self):
+        v = self._variables().get(CAL_VAR)
+        return str(v) if v else ''
+
+    # Reminder
+    def _ready(self):
+        if not self.remind or self.calibrated_on():
+            return
+        msg = ("Happy Hare isn't calibrated for this IFS yet: run "
+               "IFS_CALIBRATE (each slot with filament is loaded and purged, "
+               "about %d mm, with the nozzle hot)" % (self.length + PRE_MOVE,))
+        pconfig = self.printer.lookup_object('configfile', None)
+        if pconfig is not None and hasattr(pconfig, 'runtime_warning'):
+            pconfig.runtime_warning(msg)
+        else:
+            logging.warning("ifs_calibrate: %s", msg)
+        self.reactor.register_callback(self._prompt,
+                                       self.reactor.monotonic() + PROMPT_DELAY)
+
+    def _prompt(self, eventtime):
+        if self.snoozed or self.calibrated_on() or self.state == 'running':
+            return
+        if self._printing():
+            return
+        for line in (
+                "action:prompt_begin Calibrate the IFS",
+                "action:prompt_text Happy Hare needs each IFS slot "
+                "calibrated before it prints, so the IFS feeds exactly what "
+                "the extruder uses, and the tube length measured.",
+                "action:prompt_text Put filament in the slots you use. The "
+                "nozzle heats, and each slot purges about %d mm into the "
+                "box. It takes a few minutes per slot." % (
+                    self.length + PRE_MOVE,),
+                "action:prompt_footer_button Later|IFS_CALIBRATE "
+                "ACTION=later|secondary",
+                "action:prompt_footer_button Calibrate|IFS_CALIBRATE|primary",
+                "action:prompt_show"):
+            self.gcode.respond_raw("// " + line)
+
+    # Helpers
+    def _printing(self):
+        ps = self.printer.lookup_object('print_stats', None)
+        if ps is None:
+            return False
+        return ps.get_status(self.reactor.monotonic())['state'] in (
+            'printing', 'paused')
+
+    def _mmu_status(self):
+        mmu = self.printer.lookup_object('mmu', None)
+        if mmu is None:
+            raise Exception("Happy Hare isn't loaded")
+        return mmu.get_status(self.reactor.monotonic())
+
+    def _encoder(self, slot):
+        enc = self.printer.lookup_object(ENCODER % (slot,), None)
+        counter = getattr(enc, 'counter', None)
+        if counter is None or not hasattr(counter, 'add_sample_listener'):
+            raise Exception("slot %d's wheel can't be timed (%s needs Happy "
+                            "Hare v4.2.0-kiln.4 or later)"
+                            % (slot + 1, ENCODER % (slot,)))
+        return enc, counter
+
+    def _run(self, script):
+        if self.abort:
+            raise Abort()
+        logging.info("ifs_calibrate: %s", script)
+        self.gcode.run_script(script)
+        # Happy Hare reports most failures in its log and pauses rather
+        # than raising: stop at once then
+        st = self._mmu_status()
+        if st.get('print_state') == 'pause_locked' or st.get('is_paused'):
+            raise Exception("Happy Hare stopped at %s: %s" % (
+                script.split()[0], st.get('reason_for_pause') or
+                "see the console"))
+
+    def _expect(self, what, field, value):
+        got = self._mmu_status().get(field)
+        if got != value:
+            raise Exception("%s didn't complete (%s is %s)" % (what, field,
+                                                               got))
+
+    def _set(self, phase=None, message=None, progress=None, slot=None):
+        if phase is not None:
+            self.phase = phase
+        if message is not None:
+            self.message = message
+            self.gcode.respond_info("IFS calibration: " + message)
+        if progress is not None:
+            self.progress = max(0., min(1., progress))
+        if slot is not None:
+            self.slot = slot
+
+    def _timed(self, slot, motor, speed=SPEED):
+        """Time slot's wheel while motor moves the strand self.length mm
+        forward at speed (after a PRE_MOVE at the same speed). The wheel's
+        turns per second."""
+        enc, counter = self._encoder(slot)
+        self._run("MMU_TEST_MOVE MOTOR=%s MOVE=%.1f SPEED=%.2f"
+                  % (motor, PRE_MOVE, speed))
+        samples = []
+        listener = samples.extend
+        counter.add_sample_listener(listener)
+        try:
+            self._run("MMU_TEST_MOVE MOTOR=%s MOVE=%.1f SPEED=%.2f"
+                      % (motor, self.length, speed))
+            enc.wait_for_counts()
+        finally:
+            counter.remove_sample_listener(listener)
+        try:
+            r = wheel_period(samples, getattr(counter, 'noise', 0.002))
+        except MeasureError as e:
+            raise MeasureError("slot %d, %s at %.1f mm/s: %s" % (
+                slot + 1, motor, speed, e))
+        if r['cv'] > MAX_CV:
+            raise MeasureError(
+                "slot %d, %s: the wheel's turns vary %.1f %% (slipping or "
+                "catching?)" % (slot + 1, motor, r['cv'] * 100.))
+        r['frequency'] = 1. / r['period']
+        r['speed'] = speed
+        logging.info("ifs_calibrate: slot %d %s %.2f mm/s: %s", slot + 1,
+                     motor, speed, r)
+        return r
+
+    # Steps
+    def _heat(self, slot):
+        st = self._mmu_status()
+        materials = st.get('gate_material') or []
+        temps = st.get('gate_temperature') or []
+        material = (materials[slot] if slot < len(materials) else '') or ''
+        temp = MATERIAL_TEMPS.get(material.upper())
+        if temp is None:
+            temp = temps[slot] if slot < len(temps) and temps[slot] else 0
+            # Happy Hare's default 200 is low for most of what the IFS
+            # takes; PETG at 200 may not purge
+            temp = max(temp, 230)
+        self._set(phase='heating', message="slot %d: heating the nozzle to "
+                  "%d C" % (slot + 1, temp))
+        self._run("M109 S%d" % (temp,))
+        return temp
+
+    def _unload_if_loaded(self):
+        if self._mmu_status().get('filament_pos', 0) != FILAMENT_UNLOADED:
+            self._set(phase='unloading', message="unloading the toolhead")
+            self._run("MMU_UNLOAD")
+            self._expect("Unloading", 'filament_pos', FILAMENT_UNLOADED)
+
+    def _load(self, slot):
+        self._run("MMU_SELECT GATE=%d" % (slot,))
+        self._expect("Selecting slot %d" % (slot + 1,), 'gate', slot)
+        self._run("MMU_LOAD")
+        self._expect("Loading slot %d" % (slot + 1,), 'filament_pos',
+                     FILAMENT_LOADED)
+        self._run("_PURGE_BOX")
+
+    def _gear_slot(self, slot, i, n):
+        base, span = float(i) / n, 1. / n
+        def prog(f):
+            return 0.7 * (base + span * f)
+        res = {}
+        self.results[str(slot)] = res
+        self._set(slot=slot, progress=prog(0.))
+        self._unload_if_loaded()
+        self._heat(slot)
+        self._set(phase='loading', progress=prog(0.1),
+                  message="slot %d: loading" % (slot + 1,))
+        self._load(slot)
+        self._set(phase='pulling', progress=prog(0.3),
+                  message="slot %d: the extruder alone pulls %d mm" % (
+                      slot + 1, self.length))
+        try:
+            ext = self._timed(slot, 'extruder')
+        finally:
+            self._run("_PURGE_WIPE")
+        # The wheel's true mm per turn, from the reference
+        res['mm_per_turn'] = round(SPEED * ext['period'], 3)
+        res['extruder_cv'] = round(ext['cv'], 4)
+        self._set(phase='cutting', progress=prog(0.5),
+                  message="slot %d: cutting and unloading" % (slot + 1,))
+        self._run("MMU_UNLOAD")
+        self._expect("Unloading slot %d" % (slot + 1,), 'filament_pos',
+                     FILAMENT_UNLOADED)
+        self._set(phase='gear', progress=prog(0.6),
+                  message="slot %d: the gear alone pushes %d mm, %d times" % (
+                      slot + 1, self.length, GEAR_REPEATS))
+        ratios = []
+        for k in range(GEAR_REPEATS):
+            g = self._timed(slot, 'gear')
+            ratios.append(g['frequency'] / ext['frequency'])
+            self._run("MMU_TEST_MOVE MOVE=%.1f SPEED=%.1f"
+                      % (-(self.length + PRE_MOVE), 4 * SPEED))
+            self._set(progress=prog(0.6 + 0.3 * (k + 1) / GEAR_REPEATS))
+        res['ratios'] = [round(r, 5) for r in ratios]
+        ratio = sorted(ratios)[len(ratios) // 2]
+        spread = (max(ratios) - min(ratios)) / ratio
+        res['ratio'] = round(ratio, 5)
+        res['spread'] = round(spread, 5)
+        if self.validate:
+            # mm per turn must not depend on speed (no slip, no sampling
+            # artefact): the gear at other speeds, against its own 3 mm/s
+            per = {}
+            for v in VALIDATE_SPEEDS:
+                g = self._timed(slot, 'gear', v)
+                per[str(v)] = round(v * g['period'] / ratio, 4)
+                self._run("MMU_TEST_MOVE MOVE=%.1f SPEED=%.1f"
+                          % (-(self.length + PRE_MOVE), 4 * SPEED))
+            per[str(SPEED)] = res['mm_per_turn']
+            res['validate_mm_per_turn'] = per
+        if spread > REPEAT_TOL:
+            res['error'] = "the gear's runs differ by %.2f %%" % (
+                spread * 100.,)
+            raise MeasureError("slot %d: %s" % (slot + 1, res['error']))
+        if not MIN_RATIO <= ratio <= MAX_RATIO:
+            res['error'] = "gear/extruder %.3f is outside %.2f-%.2f" % (
+                ratio, MIN_RATIO, MAX_RATIO)
+            raise MeasureError("slot %d: %s" % (slot + 1, res['error']))
+        rd_before = self._gear_rd(slot)
+        self._run("MMU_CALIBRATE_GEAR LENGTH=%.1f MEASURED=%.3f"
+                  % (self.length, self.length * ratio))
+        res['rd_before'] = rd_before
+        res['rd'] = self._gear_rd(slot)
+        self._set(progress=prog(1.), message="slot %d: the gear moved %.2f%% "
+                  "%s than set; rotation_distance %s -> %s" % (
+                      slot + 1, abs(ratio - 1.) * 100.,
+                      "more" if ratio > 1. else "less", rd_before, res['rd']))
+
+    def _gear_rd(self, slot):
+        rds = self._variables().get('mmu_ifs_gear_rotation_distances')
+        if isinstance(rds, (list, tuple)) and slot < len(rds):
+            return rds[slot]
+        return None
+
+    def _bowden(self, slot):
+        # After the gears: Happy Hare measures the tube with the gear, so it
+        # is only right once the gear's rotation_distance is
+        self._set(phase='bowden', slot=slot, progress=0.75,
+                  message="measuring the tube length with slot %d" % (
+                      slot + 1,))
+        self._unload_if_loaded()
+        self._run("MMU_SELECT GATE=%d" % (slot,))
+        before = self._variables().get('mmu_ifs_bowden_lengths')
+        self._run("MMU_CALIBRATE_BOWDEN REPEATS=2")
+        self._expect("The tube measurement", 'filament_pos',
+                     FILAMENT_UNLOADED)
+        after = self._variables().get('mmu_ifs_bowden_lengths')
+        self.results['bowden'] = after
+        if after == before:
+            raise Exception("the tube length wasn't saved (still %s): see "
+                            "the console" % (after,))
+
+    def _check(self, slot):
+        """Loaded and synced at the new rotation_distance: the wheel must turn
+        as fast as when the extruder alone pulled."""
+        res = self.results.get(str(slot), {})
+        if not res.get('mm_per_turn'):
+            return
+        self._heat(slot)
+        self._set(phase='loading', slot=slot, progress=0.85,
+                  message="check: loading slot %d" % (slot + 1,))
+        self._load(slot)
+        self._set(phase='checking', progress=0.9,
+                  message="check: gear and extruder together")
+        try:
+            s = self._timed(slot, 'synced')
+        finally:
+            self._run("_PURGE_WIPE")
+        # Same speed: the period against the extruder's alone
+        self.check = round((res['mm_per_turn'] / (SPEED * s['period']) - 1.)
+                           * 100., 2)
+        self._set(message="check: the gear feeds %+.2f%% against the "
+                  "extruder" % (self.check,))
+        self._set(phase='unloading', progress=0.95, message="unloading")
+        self._run("MMU_UNLOAD")
+
+    def _work(self, eventtime):
+        try:
+            self._run("_MMU_AUTO_HOME")
+            done = []
+            for i, slot in enumerate(self.slots):
+                self._gear_slot(slot, i, len(self.slots))
+                done.append(slot)
+            if self.do_bowden and done:
+                self._bowden(done[0])
+            if self.do_check and done:
+                self._check(done[0])
+            self._run("M104 S0")
+            self._run("SAVE_VARIABLE VARIABLE=%s VALUE='\"%s\"'"
+                      % (CAL_VAR, time.strftime("%Y-%m-%d")))
+            self.state = 'done'
+            self._set(phase='done', progress=1., slot=-1,
+                      message="done: %s" % (", ".join(
+                          "slot %d %s" % (s + 1, self.results[str(s)]['rd'])
+                          for s in done),))
+        except Abort:
+            self.state = 'aborted'
+            self._set(phase='aborted', message="aborted")
+            self._safe_off()
+        except Exception as e:
+            logging.exception("ifs_calibrate")
+            self.state = 'failed'
+            self._set(phase='failed', message="failed: %s" % (e,))
+            self._safe_off()
+        self.work = None
+        return self.reactor.NEVER
+
+    def _safe_off(self):
+        self.abort = False
+        try:
+            self.gcode.run_script("M104 S0")
+        except Exception:
+            logging.exception("ifs_calibrate: heater off")
+
+    # Command
+    cmd_IFS_CALIBRATE_help = ("Calibrate Happy Hare's IFS gears and tube "
+                              "length: [SLOTS=0,1,..] [LENGTH=] [VALIDATE=1] "
+                              "[ACTION=abort|later|status]")
+
+    def cmd_IFS_CALIBRATE(self, gcmd):
+        action = gcmd.get('ACTION', 'start').lower()
+        if action == 'abort':
+            if self.state == 'running':
+                self.abort = True
+                gcmd.respond_info("IFS calibration: stopping after the "
+                                  "command in progress")
+            return
+        if action == 'later':
+            self.snoozed = True
+            gcmd.respond_raw("// action:prompt_end")
+            gcmd.respond_info("IFS calibration: reminder off until the next "
+                              "restart (IFS_CALIBRATE to run it)")
+            return
+        if action == 'status':
+            gcmd.respond_info("IFS calibration: %s, %s; calibrated %s\n%s" % (
+                self.state, self.message, self.calibrated_on() or "never",
+                self.results))
+            return
+        if action != 'start':
+            raise gcmd.error("ACTION is abort, later or status")
+        if self.state == 'running':
+            raise gcmd.error("IFS calibration is already running")
+        if self._printing():
+            raise gcmd.error("Not during a print")
+        st = self._mmu_status()
+        gate_status = st.get('gate_status') or []
+        text = gcmd.get('SLOTS', '')
+        if text:
+            try:
+                slots = sorted({int(s) for s in text.split(',') if s.strip()})
+            except ValueError:
+                raise gcmd.error("SLOTS is a list of slot numbers 0-3")
+        else:
+            slots = [i for i, s in enumerate(gate_status) if s and s != 0]
+        slots = [s for s in slots if 0 <= s < len(gate_status)]
+        if not slots:
+            raise gcmd.error("No slot has filament: put filament in the "
+                             "slots first")
+        for s in slots:
+            try:
+                self._encoder(s)
+            except Exception as e:
+                raise gcmd.error(str(e))
+        self.length = gcmd.get_float('LENGTH', self.length, minval=60.,
+                                     maxval=300.)
+        self.do_bowden = gcmd.get_int('BOWDEN', 1, minval=0, maxval=1)
+        self.do_check = gcmd.get_int('CHECK', 1, minval=0, maxval=1)
+        self.validate = gcmd.get_int('VALIDATE', 0, minval=0, maxval=1)
+        gcmd.respond_raw("// action:prompt_end")
+        self.slots = slots
+        self.results = {}
+        self.check = None
+        self.abort = False
+        self.state = 'running'
+        self._set(phase='starting', progress=0., slot=slots[0],
+                  message="calibrating slot%s %s" % (
+                      "s" if len(slots) > 1 else "",
+                      ", ".join(str(s + 1) for s in slots)))
+        self.work = self.reactor.register_timer(self._work,
+                                                self.reactor.NOW)
+
+    def get_status(self, eventtime):
+        return {'state': self.state, 'phase': self.phase, 'slot': self.slot,
+                'slots': list(self.slots), 'message': self.message,
+                'progress': round(self.progress, 3),
+                'results': dict(self.results), 'check': self.check,
+                'calibrated': self.calibrated_on(),
+                'length': self.length}
+
+
+def load_config(config):
+    return IfsCalibrate(config)
