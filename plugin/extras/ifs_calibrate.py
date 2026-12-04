@@ -235,6 +235,9 @@ class IfsCalibrate:
         self.gcode.register_command('IFS_CALIBRATE', self.cmd_IFS_CALIBRATE,
                                     desc=self.cmd_IFS_CALIBRATE_help)
         self.printer.register_event_handler('klippy:ready', self._ready)
+        self.gcode.register_command('IFS_WHEEL_TIME', self.cmd_IFS_WHEEL_TIME,
+                                    desc="Time a slot's wheel over one move "
+                                    "(diagnostics)")
 
     # Calibrated?
     def _variables(self):
@@ -586,6 +589,34 @@ class IfsCalibrate:
     cmd_IFS_CALIBRATE_help = ("Calibrate Happy Hare's IFS gears and tube "
                               "length: [SLOTS=0,1,..] [LENGTH=] [VALIDATE=1] "
                               "[ACTION=abort|later|status]")
+
+    def cmd_IFS_WHEEL_TIME(self, gcmd):
+        """IFS_WHEEL_TIME SLOT=n [MOTOR=gear|extruder|synced] [MOVE=200]
+        [SPEED=3]: one timed move (after a PRE_MOVE the same way), for
+        diagnostics. MOVE below 0 goes back. Moves the strand as MMU_TEST_MOVE
+        would: the caller makes room and keeps the nozzle hot for the
+        extruder."""
+        if self.state == 'running':
+            raise gcmd.error("IFS calibration is running")
+        if self._printing():
+            raise gcmd.error("Not during a print")
+        slot = gcmd.get_int('SLOT', minval=0, maxval=3)
+        motor = gcmd.get('MOTOR', 'gear')
+        if motor not in ('gear', 'extruder', 'synced'):
+            raise gcmd.error("MOTOR is gear, extruder or synced")
+        move = gcmd.get_float('MOVE', self.default_length)
+        if abs(move) < 60.:
+            raise gcmd.error("MOVE needs at least 60 mm either way")
+        speed = gcmd.get_float('SPEED', SPEED, minval=0.5, maxval=20.)
+        try:
+            r = self._timed(slot, motor, speed, move)
+        except MeasureError as e:
+            raise gcmd.error(str(e))
+        gcmd.respond_info(
+            "IFS_WHEEL_TIME slot=%d motor=%s move=%.1f speed=%.2f "
+            "frequency=%.6f rel_se=%.5f turns=%d cv=%.4f mm_per_turn=%.4f" % (
+                slot + 1, motor, move, speed, r['frequency'], r['rel_se'],
+                r['turns'], r['cv'], speed / r['frequency']))
 
     def cmd_IFS_CALIBRATE(self, gcmd):
         action = gcmd.get('ACTION', 'start').lower()
