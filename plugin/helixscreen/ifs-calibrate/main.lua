@@ -13,7 +13,6 @@ local DT = FRAME_MS / 1000
 -- Subjects (XML binds to these)
 local headline = helix.subject.string("headline", "Checking...")
 local step_text = helix.subject.string("step_text", "")
-local hint_text = helix.subject.string("hint_text", "")
 local start_text = helix.subject.string("start_text", "Calibrate")
 local ui_state = helix.subject.int("ui_state", 0)
 local mat_text = helix.subject.string("mat_text", "")
@@ -48,19 +47,17 @@ local last_state = nil
 -------------------------------------------------------------------------------
 -- Words
 
-local PHASE_HINT = {
-    starting = "Getting ready.",
-    heating = "Heating the nozzle for the purge.",
-    loading = "Loading the slot to the nozzle.",
-    pulling = "The cam lets go and the extruder alone pushes 200 mm through the nozzle at 3 mm/s, while the slot's wheel is timed.",
-    cutting = "Cutting the filament and pulling it back to the IFS.",
-    unloading = "Unloading the toolhead.",
-    gear = "The gear alone pushes the loose filament 200 mm at the same speed, three times (pulling it back fast first): the runs must agree.",
-    bowden = "Measuring the tube from the IFS to the extruder.",
-    checking = "Gear and extruder together: they should now move the same.",
-    done = "Done. The gear feeds as much as the extruder uses.",
-    failed = "Stopped. Nothing from the failed slot was saved.",
-    aborted = "Stopped. Slots finished before the stop were saved.",
+-- One line each: the screen has room for no more
+local PHASE_SHORT = {
+    starting = "getting ready",
+    heating = "heating",
+    loading = "loading",
+    pulling = "extruder run",
+    cutting = "cut and unload",
+    unloading = "unloading",
+    gear = "gear runs",
+    bowden = "measuring the tube",
+    checking = "synced check",
 }
 
 local function state_num(s)
@@ -78,8 +75,7 @@ end
 local function update_words()
     if not cal then
         headline:set("Happy Hare isn't running")
-        step_text:set("The happy-hare plugin isn't running on the printer.")
-        hint_text:set("Enable it under Settings > Plugins, then come back here.")
+        step_text:set("Happy Hare isn't running: enable it in Settings > Plugins")
         ui_state:set(0)
         return
     end
@@ -93,26 +89,31 @@ local function update_words()
     else
         headline:set("Not calibrated. Tap to calibrate.")
     end
+    local tube = ""
+    local bl = vars.mmu_ifs_bowden_lengths
+    if type(bl) == "table" and type(bl[1]) == "number" then
+        tube = string.format(", tube %.0f mm", bl[1])
+    end
     if st == "idle" then
-        local tube = ""
-        local bl = vars.mmu_ifs_bowden_lengths
-        if type(bl) == "table" and type(bl[1]) == "number" then
-            tube = string.format(" Tube length %.1f mm.", bl[1])
-        end
         if cal.calibrated and cal.calibrated ~= "" then
-            step_text:set("Calibrated " .. cal.calibrated .. "." .. tube)
+            step_text:set("Calibrated " .. cal.calibrated .. tube)
         else
-            step_text:set("The IFS isn't fully calibrated for Happy Hare yet." .. tube)
+            step_text:set("Not fully calibrated" .. tube)
         end
-        hint_text:set(string.format("Put filament in the slots to calibrate. The nozzle heats, and each slot "
-            .. "purges about %d mm into the box. A few minutes per slot.", math.floor(cal.length or 100)))
+    elseif st == "running" then
+        local what = PHASE_SHORT[cal.phase] or cal.phase or ""
+        if cal.phase == "heating" and (ext.target or 0) > 0 then
+            what = string.format("heating to %d C", math.floor(ext.target + 0.5))
+        end
+        if cal.phase == "bowden" or cal.phase == "checking" or (cal.slot or -1) < 0 then
+            step_text:set(cap(what))
+        else
+            step_text:set(string.format("Slot %d: %s", cal.slot + 1, what))
+        end
+    elseif st == "done" then
+        step_text:set(cal.check and string.format("Done, check %+.2f%%%s", cal.check, tube) or ("Done" .. tube))
     else
-        step_text:set(cap(cal.message))
-        local hint = PHASE_HINT[cal.phase] or ""
-        if st == "done" and cal.check then
-            hint = string.format("%s Check: %+.2f%% against the extruder.", hint, cal.check)
-        end
-        hint_text:set(hint)
+        step_text:set(cap(st) .. ": " .. (cal.message or ""))
     end
     start_text:set(st == "done" and "Calibrate again" or (st == "idle" and "Calibrate" or "Try again"))
 end
