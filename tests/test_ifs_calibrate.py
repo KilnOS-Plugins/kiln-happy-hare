@@ -93,32 +93,32 @@ class Combine(unittest.TestCase):
     EXT = _r(0.2645, 0.0008)
 
     def test_agreeing_runs(self):
-        back = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2831, 0.0008)]
-        ratio, err = ic.combine(self.EXT, back, _r(0.2838, 0.002))
+        gear = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2831, 0.0008)]
+        ratio, err = ic.combine(self.EXT, gear)
         self.assertAlmostEqual(ratio, 0.28333 / 0.2645, delta=0.0005)
         self.assertLess(err, ic.MAX_SE)
 
     def test_a_run_off_the_others_is_refused(self):
-        back = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2900, 0.0008)]
+        gear = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2900, 0.0008)]
         with self.assertRaises(ic.MeasureError):
-            ic.combine(self.EXT, back, _r(0.2838, 0.002))
+            ic.combine(self.EXT, gear)
 
-    def test_forward_unlike_back_is_refused(self):
-        back = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2831, 0.0008)]
-        with self.assertRaises(ic.MeasureError) as cm:
-            ic.combine(self.EXT, back, _r(0.2900, 0.002))
-        self.assertIn("forward and back", str(cm.exception))
+    def test_printer1_slot3_back_runs_agree(self):
+        # Real runs, 200 mm each: 0.08 % apart at 0.08 % each
+        gear = [_r(0.2804380, 0.00087), _r(0.2806525, 0.00080), _r(0.2806314, 0.00079)]
+        ratio, err = ic.combine(_r(0.2649479, 0.00080), gear)
+        self.assertLess(err, 0.0012)
 
     def test_noisy_runs_may_differ_more(self):
-        # The printer 1 slot 3 case: 0.65 % apart at about 0.3 % each is
-        # within their errors, and the average is good to about 0.2 %
-        back = [_r(0.28358, 0.003), _r(0.28495, 0.003), _r(0.28542, 0.003)]
-        ratio, err = ic.combine(self.EXT, back, _r(0.2850, 0.004))
-        self.assertAlmostEqual(err, 0.002, delta=0.0003)
+        # The printer 1 slot 3 case of 100 mm runs: 0.65 % apart at about
+        # 0.3 % each is within their errors; the average is good to ~0.2 %
+        gear = [_r(0.28358, 0.003), _r(0.28495, 0.003), _r(0.28542, 0.003)]
+        ratio, err = ic.combine(self.EXT, gear)
+        self.assertAlmostEqual(err, 0.0019, delta=0.0003)
 
     def test_imprecise_runs_are_flagged(self):
-        back = [_r(0.2833, 0.008), _r(0.2836, 0.008), _r(0.2831, 0.008)]
-        ratio, err = ic.combine(self.EXT, back, _r(0.2838, 0.008))
+        gear = [_r(0.2833, 0.008), _r(0.2836, 0.008), _r(0.2831, 0.008)]
+        ratio, err = ic.combine(self.EXT, gear)
         self.assertGreater(err, ic.MAX_SE)
 
 

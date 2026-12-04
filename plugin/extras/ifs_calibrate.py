@@ -29,15 +29,17 @@
 # each turn).
 #
 # Assumptions, and how each is held or checked:
-# - The wheel turns with the strand without slipping. The extruder can only
-#   be timed forward (it pushes through the nozzle; pulling, the strand
-#   leaves its gears after ~72 mm), while the gear has room for long runs
-#   only back towards the IFS (forward, the cut end reaches the toolhead
-#   after ~110 mm). So the gear runs back, all at 3 mm/s, plus one forward run
-#   that must give the same speed: the wheel turns alike both ways, checked
-#   on every slot. The turns' periods must agree (MAX_CV), and with
-#   VALIDATE=1 the gear also runs at 1.5 and 6 mm/s, which must give the same
-#   mm per turn.
+# - The wheel turns with the strand without slipping, the same way in both
+#   runs. Every timed run goes forward at 3 mm/s, so the wheel turns the same
+#   way with the same drag: back and forward differ (printer 1, slot 3: the
+#   gear pulling back read 1.15 % slower than pushing, 3 runs of 200 mm at
+#   +/-0.08 % against one of 100 mm), so only forward runs compare. The
+#   extruder can only be timed forward anyway (it pushes through the nozzle;
+#   pulling, the strand leaves its gears after ~72 mm). For room, the gear
+#   first pulls the loose strand back LENGTH + PRE_MOVE fast (untimed), then
+#   is timed pushing it forward to where it was. The turns' periods must
+#   agree (MAX_CV), and with VALIDATE=1 the gear also runs at 1.5 and
+#   6 mm/s, which must give the same mm per turn.
 # - The strand moves at the motor's speed where the wheel is. The run only
 #   counts turns in the middle of the move: a pre-move first takes up slack
 #   and lets the cam settle, the first and last crossing are dropped
@@ -82,8 +84,8 @@ import time
 
 ENCODER = 'mmu_encoder ifs_encoder_%d'
 CAL_VAR = 'ifs_hh_calibrated'
-GEAR_REPEATS = 3           # gear runs pulling back (towards the IFS)
-FORWARD_LEN = 100.         # mm, the gear's forward run (direction check)
+GEAR_REPEATS = 3           # gear runs, each after a fast pull back
+CHECK_LEN = 100.           # mm, the synced check's run
 AGREE_K = 3.               # runs must agree within K x their combined error
 SE_FLOOR = 0.0005          # relative error floor per run (effects not in the fit)
 MAX_SE = 0.003             # the result's relative error must stay below
@@ -190,34 +192,22 @@ def _err(r):
     return math.hypot(r['rel_se'], SE_FLOOR)
 
 
-def combine(ext, back, fwd):
-    """The gear/extruder speed ratio from the extruder's run, the gear's runs
-    back and its forward run (each a wheel_period() result with frequency).
-    Returns (ratio, relative error); raises MeasureError when the runs don't
-    agree within AGREE_K times their combined error."""
-    # The gear runs back: weighted by their errors
-    w = [1. / _err(r) ** 2 for r in back]
-    f_back = sum(wi * r['frequency'] for wi, r in zip(w, back)) / sum(w)
-    se_back = 1. / math.sqrt(sum(w))
-    for k, r in enumerate(back):
-        dev = abs(r['frequency'] / f_back - 1.)
-        if dev > AGREE_K * math.hypot(_err(r), se_back):
+def combine(ext, gear):
+    """The gear/extruder speed ratio from the extruder's run and the gear's
+    runs (each a wheel_period() result with frequency). Returns (ratio,
+    relative error); raises MeasureError when the gear's runs don't agree
+    within AGREE_K times their combined error."""
+    w = [1. / _err(r) ** 2 for r in gear]
+    f_gear = sum(wi * r['frequency'] for wi, r in zip(w, gear)) / sum(w)
+    se_gear = 1. / math.sqrt(sum(w))
+    for k, r in enumerate(gear):
+        dev = abs(r['frequency'] / f_gear - 1.)
+        allowed = AGREE_K * math.hypot(_err(r), se_gear)
+        if dev > allowed:
             raise MeasureError(
-                "the gear's run %d back is %.2f %% off the others (allowed "
-                "%.2f %%)" % (k + 1, dev * 100.,
-                              AGREE_K * math.hypot(_err(r), se_back) * 100.))
-    # Forward and back must give the same speed: the wheel turns the same
-    # either way, so the back runs stand for the extruder's forward run
-    dev = abs(fwd['frequency'] / f_back - 1.)
-    allowed = AGREE_K * math.hypot(_err(fwd), se_back)
-    if dev > allowed:
-        raise MeasureError(
-            "the gear forward and back differ by %.2f %% (allowed %.2f %%): "
-            "the wheel doesn't turn the same both ways" % (
-                dev * 100., allowed * 100.))
-    ratio = f_back / ext['frequency']
-    err = math.hypot(se_back, _err(ext))
-    return ratio, err
+                "the gear's run %d is %.2f %% off the others (allowed %.2f %%)"
+                % (k + 1, dev * 100., allowed * 100.))
+    return f_gear / ext['frequency'], math.hypot(se_gear, _err(ext))
 
 
 class IfsCalibrate:
@@ -457,37 +447,32 @@ class IfsCalibrate:
         self._expect("Unloading slot %d" % (slot + 1,), 'filament_pos',
                      FILAMENT_UNLOADED)
         self._set(phase='gear', progress=prog(0.6),
-                  message="slot %d: the gear alone pulls the loose filament "
-                  "back %d mm, %d times, then pushes it %d mm" % (
-                      slot + 1, self.length, GEAR_REPEATS, FORWARD_LEN))
-        back = []
+                  message="slot %d: the gear alone pushes the loose filament "
+                  "%d mm, %d times" % (slot + 1, self.length, GEAR_REPEATS))
+        back = "MMU_TEST_MOVE MOTOR=gear MOVE=%.1f SPEED=%.1f" % (
+            -(self.length + PRE_MOVE), 4 * SPEED)
+        gear = []
         for k in range(GEAR_REPEATS):
-            back.append(self._timed(slot, 'gear', SPEED, -self.length))
-            # Back to where it started, for the next run
-            self._run("MMU_TEST_MOVE MOVE=%.1f SPEED=%.1f"
-                      % (self.length + PRE_MOVE, 4 * SPEED))
-            self._set(progress=prog(0.6 + 0.3 * (k + 1) / (GEAR_REPEATS + 1)))
-        fwd = self._timed(slot, 'gear', SPEED, FORWARD_LEN)
-        self._run("MMU_TEST_MOVE MOVE=%.1f SPEED=%.1f"
-                  % (-(FORWARD_LEN + PRE_MOVE), 4 * SPEED))
+            # Room first: back fast, untimed; the timed run returns it
+            self._run(back)
+            gear.append(self._timed(slot, 'gear'))
+            self._set(progress=prog(0.6 + 0.3 * (k + 1) / GEAR_REPEATS))
         res['ratios'] = [round(r['frequency'] / ext['frequency'], 5)
-                         for r in back]
-        res['forward_ratio'] = round(fwd['frequency'] / ext['frequency'], 5)
+                         for r in gear]
         if self.validate:
             # mm per turn must not depend on speed (no slip, no sampling
-            # artefact): the gear at other speeds, against its 3 mm/s back
-            f3 = sum(r['frequency'] for r in back) / len(back)
+            # artefact): the gear at other speeds, against its 3 mm/s runs
+            f3 = sum(r['frequency'] for r in gear) / len(gear)
             per = {}
             for v in VALIDATE_SPEEDS:
-                g = self._timed(slot, 'gear', v, -self.length)
+                self._run(back)
+                g = self._timed(slot, 'gear', v)
                 per[str(v)] = round(v / g['frequency'] / (SPEED / f3)
                                     * res['mm_per_turn'], 4)
-                self._run("MMU_TEST_MOVE MOVE=%.1f SPEED=%.1f"
-                          % (self.length + PRE_MOVE, 4 * SPEED))
             per[str(SPEED)] = res['mm_per_turn']
             res['validate_mm_per_turn'] = per
         try:
-            ratio, err = combine(ext, back, fwd)
+            ratio, err = combine(ext, gear)
         except MeasureError as e:
             res['error'] = str(e)
             raise MeasureError("slot %d: %s" % (slot + 1, res['error']))
@@ -548,7 +533,7 @@ class IfsCalibrate:
         self._set(phase='checking', progress=0.9,
                   message="check: gear and extruder together")
         try:
-            s = self._timed(slot, 'synced', SPEED, FORWARD_LEN)
+            s = self._timed(slot, 'synced', SPEED, CHECK_LEN)
         finally:
             self._run("_PURGE_WIPE")
         # Same speed: the period against the extruder's alone
