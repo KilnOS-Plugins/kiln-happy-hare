@@ -67,7 +67,8 @@
 # The wheel's mm per turn (v / f_extruder) is reported too: half of it is
 # the encoder_resolution the wheel really has.
 #
-# IFS_CALIBRATE [SLOTS=0,1,..] [LENGTH=200] [BOWDEN=1] [CHECK=1] [VALIDATE=0]
+# IFS_CALIBRATE [SLOTS=0,1,..] [LENGTH=200] [GEARS=1] [BOWDEN=1] [CHECK=1] [VALIDATE=0]
+#   GEARS=0: only the tube length and the check (gears calibrated before)
 # IFS_CALIBRATE ACTION=abort      stop after the command in progress
 # IFS_CALIBRATE ACTION=later      no reminder until the next restart
 # IFS_CALIBRATE ACTION=status     the last results in the console
@@ -230,7 +231,7 @@ class IfsCalibrate:
         self.abort = False
         self.snoozed = False
         self.work = None
-        self.do_bowden = self.do_check = 1
+        self.do_bowden = self.do_check = self.do_gears = 1
         self.validate = 0
         self.gcode.register_command('IFS_CALIBRATE', self.cmd_IFS_CALIBRATE,
                                     desc=self.cmd_IFS_CALIBRATE_help)
@@ -514,7 +515,16 @@ class IfsCalibrate:
         self._unload_if_loaded()
         self._run("MMU_SELECT GATE=%d" % (slot,))
         before = self._variables().get('mmu_ifs_bowden_lengths')
-        self._run("MMU_CALIBRATE_BOWDEN REPEATS=2")
+        # Happy Hare measures with the wheel: a fast move of BOWDEN_LENGTH,
+        # then on until the strand stops at the extruder's gears. It needs
+        # that estimate, a little short: the slot's saved length, less 10 %
+        saved = before[slot] if isinstance(before, (list, tuple)) and \
+            slot < len(before) else None
+        if not isinstance(saved, (int, float)) or saved < 100.:
+            raise Exception("no tube length saved for slot %d to start the "
+                            "measurement from (%s)" % (slot + 1, before))
+        self._run("MMU_CALIBRATE_BOWDEN REPEATS=2 BOWDEN_LENGTH=%.0f"
+                  % (0.9 * saved,))
         self._expect("The tube measurement", 'filament_pos',
                      FILAMENT_UNLOADED)
         after = self._variables().get('mmu_ifs_bowden_lengths')
@@ -527,12 +537,20 @@ class IfsCalibrate:
         """Loaded and synced at the new rotation_distance: the wheel must turn
         as fast as when the extruder alone pulled."""
         res = self.results.get(str(slot), {})
-        if not res.get('mm_per_turn'):
-            return
         self._heat(slot)
         self._set(phase='loading', slot=slot, progress=0.85,
                   message="check: loading slot %d" % (slot + 1,))
         self._load(slot)
+        if not res.get('mm_per_turn'):
+            # No gear run this time (GEARS=0): the extruder alone first
+            self._set(phase='pulling', progress=0.88,
+                      message="check: the extruder alone")
+            try:
+                ext = self._timed(slot, 'extruder', SPEED, CHECK_LEN)
+            finally:
+                self._run("_PURGE_WIPE")
+            res = self.results.setdefault(str(slot), {})
+            res['mm_per_turn'] = round(SPEED * ext['period'], 3)
         self._set(phase='checking', progress=0.9,
                   message="check: gear and extruder together")
         try:
@@ -551,9 +569,12 @@ class IfsCalibrate:
         try:
             self._run("_MMU_AUTO_HOME")
             done = []
-            for i, slot in enumerate(self.slots):
-                self._gear_slot(slot, i, len(self.slots))
-                done.append(slot)
+            if self.do_gears:
+                for i, slot in enumerate(self.slots):
+                    self._gear_slot(slot, i, len(self.slots))
+                    done.append(slot)
+            else:
+                done = list(self.slots)
             if self.do_bowden and done:
                 self._bowden(done[0])
             if self.do_check and done:
@@ -670,6 +691,7 @@ class IfsCalibrate:
             temps[s] = mt
         self.length = gcmd.get_float('LENGTH', self.default_length, minval=60.,
                                      maxval=300.)
+        self.do_gears = gcmd.get_int('GEARS', 1, minval=0, maxval=1)
         self.do_bowden = gcmd.get_int('BOWDEN', 1, minval=0, maxval=1)
         self.do_check = gcmd.get_int('CHECK', 1, minval=0, maxval=1)
         self.validate = gcmd.get_int('VALIDATE', 0, minval=0, maxval=1)
