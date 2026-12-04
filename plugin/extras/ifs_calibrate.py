@@ -79,9 +79,11 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import ast
 import json
 import logging
 import math
+import shlex
 import time
 
 ENCODER = 'mmu_encoder ifs_encoder_%d'
@@ -524,10 +526,20 @@ class IfsCalibrate:
         slots[str(slot)] = {'ratio': round(ratio, 5), 'error': round(err, 5),
                             'rd': rd, 'length': self.length,
                             'date': time.strftime("%Y-%m-%d %H:%M")}
-        # JSON without spaces: one G-code parameter, read back as a dict
-        self._run("SAVE_VARIABLE VARIABLE=%s VALUE=%s" % (
-            SLOTS_VAR, json.dumps(slots, separators=(',', ':'),
-                                  sort_keys=True)))
+        value = "'%s'" % (json.dumps(slots, separators=(',', ':'),
+                                     sort_keys=True),)
+        # Klipper splits the parameters with shlex (quotes removed) and
+        # literal_evals the value, and a SyntaxError there is an internal
+        # error that shuts Klipper down: check it the same way first
+        try:
+            parsed = ast.literal_eval(shlex.split(value)[0])
+        except (ValueError, SyntaxError) as e:
+            logging.warning("ifs_calibrate: slot record not saved: %s", e)
+            return
+        if parsed != slots:
+            logging.warning("ifs_calibrate: slot record not saved: %r", parsed)
+            return
+        self._run("SAVE_VARIABLE VARIABLE=%s VALUE=%s" % (SLOTS_VAR, value))
 
     def _gear_rd(self, slot):
         rds = self._variables().get('mmu_ifs_gear_rotation_distances')

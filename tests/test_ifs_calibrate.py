@@ -172,9 +172,11 @@ class SaveSlot(unittest.TestCase):
         cal._save_slot(0, 1.04731, 0.00312, 4.7129)
         cmd = sent[0]
         self.assertTrue(cmd.startswith("SAVE_VARIABLE VARIABLE=%s VALUE=" % ic.SLOTS_VAR))
-        value = cmd.split("VALUE=", 1)[1]
-        self.assertNotIn(" VALUE", value)
-        saved = ast.literal_eval(value)
+        # As Klipper parses it: shlex (posix) splits and unquotes the
+        # parameters, then save_variables literal_evals the value
+        import shlex
+        params = dict(p.split('=', 1) for p in shlex.split(cmd)[1:])
+        saved = ast.literal_eval(params['VALUE'])
         self.assertEqual(saved['1'], {'ratio': 1.07})
         self.assertEqual(saved['0']['rd'], 4.7129)
         self.assertEqual(saved['0']['error'], 0.00312)

@@ -15,6 +15,9 @@ local headline = helix.subject.string("headline", "Checking...")
 local step_text = helix.subject.string("step_text", "")
 local start_text = helix.subject.string("start_text", "Calibrate")
 local ui_state = helix.subject.int("ui_state", 0)
+local info_step_text = helix.subject.string("info_step_text", "")
+local info_what_text = helix.subject.string("info_what_text", "")
+local info_slots_text = helix.subject.string("info_slots_text", "")
 local mat_text = helix.subject.string("mat_text", "")
 local mat_temps_text = helix.subject.string("mat_temps_text", "")
 
@@ -47,6 +50,22 @@ local last_state = nil
 -------------------------------------------------------------------------------
 -- Words
 
+-- What each step does, for the info dialog
+local PHASE_HINT = {
+    starting = "Homing and getting ready.",
+    heating = "Heating the nozzle to the slot's material temperature for the load and the purge.",
+    loading = "Loading the slot to the nozzle and purging.",
+    pulling = "The cam lets go and the extruder alone pushes the filament through the nozzle at 3 mm/s, while the slot's wheel is timed.",
+    cutting = "Cutting the filament and parking it near the toolhead.",
+    unloading = "Unloading the toolhead.",
+    gear = "The gear alone pushes the loose filament at the same speed, three times, after pulling it back fast; the runs must agree. Gear speed over extruder speed is the correction.",
+    bowden = "Measuring the tube: a fast move, then on until the strand stops at the extruder's gears.",
+    checking = "Gear and extruder together: the wheel must turn as fast as with the extruder alone.",
+    done = "Done. The gear feeds as much as the extruder uses.",
+    failed = "Stopped. Nothing from the failed slot was saved.",
+    aborted = "Stopped. Slots finished before the stop were saved.",
+}
+
 -- One line each: the screen has room for no more
 local PHASE_SHORT = {
     starting = "getting ready",
@@ -70,6 +89,57 @@ end
 local function cap(s)
     if not s or s == "" then return "" end
     return s:sub(1, 1):upper() .. s:sub(2)
+end
+
+local function correction(ratio, err)
+    local t = string.format("%+.2f%%", (ratio - 1) * 100)
+    if err then t = t .. string.format(" +/- %.2f%%", err * 100) end
+    return t
+end
+
+local info = nil          -- the open info dialog
+
+local function update_info()
+    if not cal then
+        info_step_text:set("Happy Hare isn't running: enable the happy-hare plugin in Settings > Plugins.")
+        info_what_text:set("")
+        info_slots_text:set("")
+        return
+    end
+    local st = cal.state or "idle"
+    info_step_text:set(cal.message and cal.message ~= "" and cap(cal.message) or "Idle.")
+    local key = (st == "running") and cal.phase or st
+    info_what_text:set(PHASE_HINT[key] or "")
+    local lines = {}
+    local res = cal.results or {}
+    local recs = vars.ifs_hh_slots or {}
+    local rds = vars.mmu_ifs_gear_rotation_distances or {}
+    for s = 0, 3 do
+        local r = res[tostring(s)] or {}
+        local rec = recs[tostring(s)]
+        local rd = type(rds[s + 1]) == "number" and string.format("%.4f", rds[s + 1]) or "--"
+        local line
+        if r.ratio then
+            line = string.format("Slot %d: %s now, rotation distance %s -> %s", s + 1,
+                correction(r.ratio, r.uncertainty), tostring(r.rd_before or "?"), tostring(r.rd or rd))
+        elseif r.error then
+            line = string.format("Slot %d: %s", s + 1, r.error)
+        elseif type(rec) == "table" and rec.ratio then
+            line = string.format("Slot %d: %s on %s, rotation distance %s", s + 1,
+                correction(rec.ratio, rec.error), tostring(rec.date or "?"), rd)
+        else
+            line = string.format("Slot %d: not measured, rotation distance %s", s + 1, rd)
+        end
+        lines[#lines + 1] = line
+    end
+    local bl = vars.mmu_ifs_bowden_lengths
+    if type(bl) == "table" and type(bl[1]) == "number" then
+        lines[#lines + 1] = string.format("Tube length %.1f mm", bl[1])
+    end
+    if cal.check then
+        lines[#lines + 1] = string.format("Check: the gear feeds %+.2f%% against the extruder", cal.check)
+    end
+    info_slots_text:set(table.concat(lines, "\n"))
 end
 
 local function update_words()
@@ -116,13 +186,9 @@ local function update_words()
         step_text:set(cap(st) .. ": " .. (cal.message or ""))
     end
     start_text:set(st == "done" and "Calibrate again" or (st == "idle" and "Calibrate" or "Try again"))
+    if info then update_info() end
 end
 
-local function correction(ratio, err)
-    local t = string.format("%+.2f%%", (ratio - 1) * 100)
-    if err then t = t .. string.format(" +/- %.2f%%", err * 100) end
-    return t
-end
 
 -- Each slot: this run's result while it has one, else the last saved
 -- (ifs_hh_slots, written by IFS_CALIBRATE) and Happy Hare's saved
@@ -762,6 +828,16 @@ helix.ui.on("start", function()
                 end,
             })
     end)
+end)
+
+helix.ui.on("info", function()
+    if info then return end
+    update_info()
+    info = helix.ui.dialog("ifs-calibrate__info", {on_close = function() info = nil end})
+end)
+
+helix.ui.on("info_ok", function()
+    if info then info:close() end
 end)
 
 helix.ui.on("abort", function()

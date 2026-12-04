@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<component>
+  <!-- The details behind the one-line status: the step's full message and
+       what it does, each slot's last measurement, the tube length and the
+       check. Opened by the info button on the calibration screen. -->
+  <view extends="ui_dialog" width="content" height="content" align="center" flex_flow="column" style_pad_gap="0">
+    <modal_header title="IFS calibration" title_tag="IFS calibration"
+                  icon_name="ifs-calibrate__info_hicon" title_name="ifs-calibrate__info_title"
+                  close_name="ifs-calibrate__info_close"/>
+    <lv_obj name="ifs-calibrate__info_body"
+            width="560" height="content" flex_flow="column" style_pad_all="#space_lg" style_pad_gap="#space_sm"
+            style_bg_opa="0" style_border_width="0" scrollable="false">
+      <text_body name="ifs-calibrate__info_step" bind_text="ifs-calibrate__info_step_text"
+                 width="100%" long_mode="wrap"/>
+      <text_small name="ifs-calibrate__info_what" bind_text="ifs-calibrate__info_what_text"
+                  width="100%" long_mode="wrap" style_text_color="#text_muted"/>
+      <text_small name="ifs-calibrate__info_slots" bind_text="ifs-calibrate__info_slots_text"
+                  width="100%" long_mode="wrap" style_text_color="#text"/>
+    </lv_obj>
+    <modal_button_row primary_text="OK" primary_tag="OK" primary_callback="plugin_event"
+                      primary_user_data="ifs-calibrate__info_ok" hide_secondary="true"
+                      primary_name="ifs-calibrate__info_okb" secondary_name="ifs-calibrate__info_s"
+                      tertiary_name="ifs-calibrate__info_t" quaternary_name="ifs-calibrate__info_q"
+                      tertiary_divider_name="ifs-calibrate__info_dt"
+                      quaternary_divider_name="ifs-calibrate__info_dq"/>
+  </view>
+</component>
