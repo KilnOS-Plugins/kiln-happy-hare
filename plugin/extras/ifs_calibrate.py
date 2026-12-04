@@ -547,12 +547,11 @@ class IfsCalibrate:
             return rds[slot]
         return None
 
-    def _bowden(self, slot):
+    def _bowden(self, slot, k=0, n=1):
         # After the gears: Happy Hare measures the tube with the gear, so it
         # is only right once the gear's rotation_distance is
-        self._set(phase='bowden', slot=slot, progress=0.75,
-                  message="measuring the tube length with slot %d" % (
-                      slot + 1,))
+        self._set(phase='bowden', slot=slot, progress=0.7 + 0.15 * k / n,
+                  message="measuring slot %d's tube" % (slot + 1,))
         self._unload_if_loaded()
         self._run("MMU_SELECT GATE=%d" % (slot,))
         before = self._variables().get('mmu_ifs_bowden_lengths')
@@ -570,6 +569,8 @@ class IfsCalibrate:
                      FILAMENT_UNLOADED)
         after = self._variables().get('mmu_ifs_bowden_lengths')
         self.results['bowden'] = after
+        if isinstance(after, (list, tuple)) and slot < len(after):
+            self.results.setdefault(str(slot), {})['tube'] = after[slot]
         if after == before:
             raise Exception("the tube length wasn't saved (still %s): see "
                             "the console" % (after,))
@@ -616,8 +617,10 @@ class IfsCalibrate:
                     done.append(slot)
             else:
                 done = list(self.slots)
-            if self.do_bowden and done:
-                self._bowden(done[0])
+            if self.do_bowden:
+                # Each slot has its own tube: measure every calibrated slot's
+                for k, slot in enumerate(done):
+                    self._bowden(slot, k, len(done))
             if self.do_check and done:
                 self._check(done[0])
             self._run("M104 S0")

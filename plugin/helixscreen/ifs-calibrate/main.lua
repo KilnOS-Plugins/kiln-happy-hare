@@ -24,8 +24,8 @@ local mat_temps_text = helix.subject.string("mat_temps_text", "")
 local scene = helix.canvas("scene")
 local badge = helix.canvas("badge")
 local results = helix.ui.table("results", {
-    columns = {{title = "Slot", width = 12}, {title = "Last correction", width = 52},
-               {title = "Rotation distance"}},
+    columns = {{title = "Slot", width = 10}, {title = "Last correction", width = 40},
+               {title = "Rotation dist.", width = 26}, {title = "Tube"}},
 })
 
 -- Printer state
@@ -118,6 +118,9 @@ local function update_info()
         local r = res[tostring(s)] or {}
         local rec = recs[tostring(s)]
         local rd = type(rds[s + 1]) == "number" and string.format("%.4f", rds[s + 1]) or "--"
+        local bls = vars.mmu_ifs_bowden_lengths
+        local tube = (type(bls) == "table" and type(bls[s + 1]) == "number")
+            and string.format(", tube %.1f mm", bls[s + 1]) or ""
         local line
         if r.ratio then
             line = string.format("Slot %d: %s now, rotation distance %s -> %s", s + 1,
@@ -130,11 +133,7 @@ local function update_info()
         else
             line = string.format("Slot %d: not measured, rotation distance %s", s + 1, rd)
         end
-        lines[#lines + 1] = line
-    end
-    local bl = vars.mmu_ifs_bowden_lengths
-    if type(bl) == "table" and type(bl[1]) == "number" then
-        lines[#lines + 1] = string.format("Tube length %.1f mm", bl[1])
+        lines[#lines + 1] = line .. tube
     end
     if cal.check then
         lines[#lines + 1] = string.format("Check: the gear feeds %+.2f%% against the extruder", cal.check)
@@ -160,10 +159,6 @@ local function update_words()
         headline:set("Not calibrated. Tap to calibrate.")
     end
     local tube = ""
-    local bl = vars.mmu_ifs_bowden_lengths
-    if type(bl) == "table" and type(bl[1]) == "number" then
-        tube = string.format(", tube %.0f mm", bl[1])
-    end
     if st == "idle" then
         if cal.calibrated and cal.calibrated ~= "" then
             step_text:set("Calibrated " .. cal.calibrated .. tube)
@@ -175,7 +170,7 @@ local function update_words()
         if cal.phase == "heating" and (ext.target or 0) > 0 then
             what = string.format("heating to %d C", math.floor(ext.target + 0.5))
         end
-        if cal.phase == "bowden" or cal.phase == "checking" or (cal.slot or -1) < 0 then
+        if cal.phase == "checking" or (cal.slot or -1) < 0 then
             step_text:set(cap(what))
         else
             step_text:set(string.format("Slot %d: %s", cal.slot + 1, what))
@@ -201,17 +196,21 @@ local function update_table()
     for s = 0, 3 do
         local r = res[tostring(s)] or {}
         local rec = recs[tostring(s)]
-        local vs, rd = "not measured", "--"
+        local vs, rd, tube = "not measured", "--", "--"
         if type(rds[s + 1]) == "number" then rd = string.format("%.4f", rds[s + 1]) end
+        local bls = vars.mmu_ifs_bowden_lengths
+        if type(bls) == "table" and type(bls[s + 1]) == "number" then
+            tube = string.format("%.0f mm", bls[s + 1])
+        end
         if r.ratio then
             vs = correction(r.ratio, r.uncertainty) .. " (now)"
             if r.rd then rd = string.format("%s -> %s", tostring(r.rd_before or "?"), tostring(r.rd)) end
         elseif r.error then
             vs = r.error
         elseif type(rec) == "table" and rec.ratio then
-            vs = correction(rec.ratio, rec.error) .. " (" .. tostring(rec.date or "?") .. ")"
+            vs = correction(rec.ratio, rec.error)
         end
-        rows[#rows + 1] = {key = tostring(s), tostring(s + 1), vs, rd}
+        rows[#rows + 1] = {key = tostring(s), tostring(s + 1), vs, rd, tube}
     end
     results:set_rows(rows)
 end
