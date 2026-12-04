@@ -116,7 +116,7 @@ class Combine(unittest.TestCase):
         # 0.3 % each is within their errors; the average is good to ~0.2 %
         gear = [_r(0.28358, 0.003), _r(0.28495, 0.003), _r(0.28542, 0.003)]
         ratio, err = ic.combine(self.EXT, gear)
-        self.assertAlmostEqual(err, 0.0035, delta=0.0004)
+        self.assertAlmostEqual(err, 0.0054, delta=0.0004)
 
     def test_imprecise_runs_are_flagged(self):
         gear = [_r(0.2833, 0.012), _r(0.2836, 0.012), _r(0.2831, 0.012)]

@@ -67,7 +67,7 @@
 # The wheel's mm per turn (v / f_extruder) is reported too: half of it is
 # the encoder_resolution the wheel really has.
 #
-# IFS_CALIBRATE [SLOTS=0,1,..] [LENGTH=200] [GEARS=1] [BOWDEN=1] [CHECK=1] [VALIDATE=0]
+# IFS_CALIBRATE [SLOTS=0,1,..] [LENGTH=200] [GEARS=1] [BOWDEN=0] [CHECK=1] [VALIDATE=0]
 #   GEARS=0: only the tube length and the check (gears calibrated before)
 # IFS_CALIBRATE ACTION=abort      stop after the command in progress
 # IFS_CALIBRATE ACTION=later      no reminder until the next restart
@@ -93,13 +93,15 @@ GEAR_REPEATS = 3           # gear runs, each after a fast pull back
 CHECK_LEN = 100.           # mm, the synced check's run
 AGREE_K = 3.               # runs must agree within K x their combined error
 SE_FLOOR = 0.0005          # relative error floor per run (effects not in the fit)
-# The extruder's speed varies from one load to the next by more than a run's
-# fit shows (printer 1, slot 3: 0.26456, 0.26495, 0.26416 turns/s, 200 mm
-# runs at +/-0.06-0.08 % each), likely along the filament (diameter): its
-# error has this floor, which the gear's repeated runs over the same strand
-# can't show either
-EXT_FLOOR = 0.003
-MAX_SE = 0.005             # the result's relative error must stay below
+# A slot's result varies from one load to the next by more than a run's fit
+# shows: the extruder and the gear both read differently on fresh filament
+# (printer 1: the extruder 0.3-0.5 % between loads; slots 1 and 4 calibrated
+# again read -0.23 % then +0.66 %, and -0.76 %, at +/-0.3 % each), likely
+# along the filament (diameter, at both drives). The gear's repeated runs
+# re-push the same strand and can't show it: the result's error has this
+# floor
+EXT_FLOOR = 0.005
+MAX_SE = 0.008             # the result's relative error must stay below
 MIN_RATIO, MAX_RATIO = 0.90, 1.10
 MAX_CV = 0.05              # cycle-to-cycle variation of the wheel's period
 MIN_SWING = 0.05           # of full scale; the wheel swings ~0.3
@@ -739,7 +741,10 @@ class IfsCalibrate:
         self.length = gcmd.get_float('LENGTH', self.default_length, minval=60.,
                                      maxval=300.)
         self.do_gears = gcmd.get_int('GEARS', 1, minval=0, maxval=1)
-        self.do_bowden = gcmd.get_int('BOWDEN', 1, minval=0, maxval=1)
+        # Off by default: Happy Hare's tube measurement feeds from the gate,
+        # but an IFS strand parks near the toolhead and is fed into the
+        # extruder (printer 1); loads from the park point don't use it
+        self.do_bowden = gcmd.get_int('BOWDEN', 0, minval=0, maxval=1)
         self.do_check = gcmd.get_int('CHECK', 1, minval=0, maxval=1)
         self.validate = gcmd.get_int('VALIDATE', 0, minval=0, maxval=1)
         gcmd.respond_raw("// action:prompt_end")
