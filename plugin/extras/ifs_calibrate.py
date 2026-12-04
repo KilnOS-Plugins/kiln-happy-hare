@@ -57,10 +57,10 @@
 #   (MIN_SWING) or has too few turns is refused, never saved.
 # - Precise enough: each run's period carries a standard error from its fit
 #   (the turn-to-turn jitter of the crossing times), with a floor (SE_FLOOR)
-#   for what the fit can't see. The gear's runs back are averaged by those
-#   errors and must agree within AGREE_K times their combined error, as must
-#   the forward run; the ratio's error (gear and extruder combined) must stay
-#   under MAX_SE. Else nothing is saved. Longer runs (LENGTH, 200 mm) time
+#   for what the fit can't see. The gear's runs are averaged by those errors
+#   and must agree within AGREE_K times their combined error; the ratio's
+#   error (gear and extruder combined, the extruder's with EXT_FLOOR for its
+#   load-to-load variation) must stay under MAX_SE. Else nothing is saved. Longer runs (LENGTH, 200 mm) time
 #   more turns: the error falls about with the length to the power 1.5.
 #
 # The ratio goes to MMU_CALIBRATE_GEAR (new = current * measured / length).
@@ -89,7 +89,13 @@ GEAR_REPEATS = 3           # gear runs, each after a fast pull back
 CHECK_LEN = 100.           # mm, the synced check's run
 AGREE_K = 3.               # runs must agree within K x their combined error
 SE_FLOOR = 0.0005          # relative error floor per run (effects not in the fit)
-MAX_SE = 0.003             # the result's relative error must stay below
+# The extruder's speed varies from one load to the next by more than a run's
+# fit shows (printer 1, slot 3: 0.26456, 0.26495, 0.26416 turns/s, 200 mm
+# runs at +/-0.06-0.08 % each), likely along the filament (diameter): its
+# error has this floor, which the gear's repeated runs over the same strand
+# can't show either
+EXT_FLOOR = 0.003
+MAX_SE = 0.005             # the result's relative error must stay below
 MIN_RATIO, MAX_RATIO = 0.90, 1.10
 MAX_CV = 0.05              # cycle-to-cycle variation of the wheel's period
 MIN_SWING = 0.05           # of full scale; the wheel swings ~0.3
@@ -208,7 +214,8 @@ def combine(ext, gear):
             raise MeasureError(
                 "the gear's run %d is %.2f %% off the others (allowed %.2f %%)"
                 % (k + 1, dev * 100., allowed * 100.))
-    return f_gear / ext['frequency'], math.hypot(se_gear, _err(ext))
+    return f_gear / ext['frequency'], math.hypot(se_gear, _err(ext),
+                                                  EXT_FLOOR)
 
 
 class IfsCalibrate:
@@ -450,7 +457,7 @@ class IfsCalibrate:
         # The wheel's true mm per turn, from the reference
         res['mm_per_turn'] = round(SPEED * ext['period'], 3)
         res['extruder_cv'] = round(ext['cv'], 4)
-        res['extruder_error'] = round(_err(ext), 5)
+        res['extruder_error'] = round(math.hypot(_err(ext), EXT_FLOOR), 5)
         self._set(phase='cutting', progress=prog(0.5),
                   message="slot %d: cutting and unloading" % (slot + 1,))
         self._run("MMU_UNLOAD")
