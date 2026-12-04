@@ -223,8 +223,9 @@ class IfsCalibrate:
                 "action:prompt_text Happy Hare needs each IFS slot "
                 "calibrated before it prints, so the IFS feeds exactly what "
                 "the extruder uses, and the tube length measured.",
-                "action:prompt_text Put filament in the slots you use. The "
-                "nozzle heats, and each slot purges about %d mm into the "
+                "action:prompt_text Put filament in the slots you use and "
+                "set each slot's material. The nozzle heats to that "
+                "material's temperature, and each slot purges about %d mm into the "
                 "box. It takes a few minutes per slot." % (
                     self.length + PRE_MOVE,),
                 "action:prompt_footer_button Later|IFS_CALIBRATE "
@@ -318,19 +319,37 @@ class IfsCalibrate:
         return r
 
     # Steps
-    def _heat(self, slot):
+    def _slot_temp(self, slot):
+        """(material, nozzle temperature) for a slot, or an error text. The
+        temperature comes from the material the owner set for the slot, never
+        from Happy Hare's default (200 C, which can't be told apart from a
+        chosen 200 and is too cold for PETG): the calibration and Happy Hare's
+        own heating for an unload use it."""
         st = self._mmu_status()
         materials = st.get('gate_material') or []
         temps = st.get('gate_temperature') or []
         material = (materials[slot] if slot < len(materials) else '') or ''
-        temp = MATERIAL_TEMPS.get(material.upper())
+        if not material.strip():
+            return None, ("slot %d has no material set: set it on the screen "
+                          "(or MMU_GATE_MAP GATE=%d MATERIAL=PETG) so the "
+                          "nozzle heats to the right temperature" % (
+                              slot + 1, slot))
+        temp = MATERIAL_TEMPS.get(material.strip().upper())
         if temp is None:
+            # Another material: the slot's own temperature, as the owner set it
             temp = temps[slot] if slot < len(temps) and temps[slot] else 0
-            # Happy Hare's default 200 is low for most of what the IFS
-            # takes; PETG at 200 may not purge
-            temp = max(temp, 230)
+            if temp < 170:
+                return None, ("slot %d (%s) has no nozzle temperature set: "
+                              "MMU_GATE_MAP GATE=%d TEMP=..." % (
+                                  slot + 1, material, slot))
+        return (material, int(temp)), None
+
+    def _heat(self, slot):
+        (material, temp), err = self._slot_temp(slot)
+        if err:
+            raise Exception(err)
         self._set(phase='heating', message="slot %d: heating the nozzle to "
-                  "%d C" % (slot + 1, temp))
+                  "%d C (%s)" % (slot + 1, temp, material))
         self._run("M109 S%d" % (temp,))
         return temp
 
@@ -554,6 +573,12 @@ class IfsCalibrate:
                 self._encoder(s)
             except Exception as e:
                 raise gcmd.error(str(e))
+        temps = {}
+        for s in slots:
+            mt, err = self._slot_temp(s)
+            if err:
+                raise gcmd.error(err)
+            temps[s] = mt
         self.length = gcmd.get_float('LENGTH', self.length, minval=60.,
                                      maxval=300.)
         self.do_bowden = gcmd.get_int('BOWDEN', 1, minval=0, maxval=1)
@@ -565,10 +590,18 @@ class IfsCalibrate:
         self.check = None
         self.abort = False
         self.state = 'running'
+        # Happy Hare heats to the slot's temperature for an unload it can't do
+        # cold: make it the confirmed one
+        gate_temps = self._mmu_status().get('gate_temperature') or []
+        for s in slots:
+            t = temps[s][1]
+            if s >= len(gate_temps) or gate_temps[s] != t:
+                self.gcode.run_script_from_command(
+                    "MMU_GATE_MAP GATE=%d TEMP=%d QUIET=1" % (s, t))
         self._set(phase='starting', progress=0., slot=slots[0],
-                  message="calibrating slot%s %s" % (
-                      "s" if len(slots) > 1 else "",
-                      ", ".join(str(s + 1) for s in slots)))
+                  message="calibrating %s" % (", ".join(
+                      "slot %d (%s %d C)" % (s + 1, temps[s][0], temps[s][1])
+                      for s in slots)))
         self.work = self.reactor.register_timer(self._work,
                                                 self.reactor.NOW)
 

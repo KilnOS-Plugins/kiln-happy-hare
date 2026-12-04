@@ -55,3 +55,34 @@ class T(unittest.TestCase):
         with self.assertRaises(ic.MeasureError): run(3.0, length=40.)
 if __name__ == "__main__":
     unittest.main()
+
+
+class SlotTemp(unittest.TestCase):
+    """The nozzle temperature comes from the slot's material, never from
+    Happy Hare's default of 200 C (too cold for PETG)."""
+
+    def slot_temp(self, materials, temps, slot=0):
+        cal = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        cal._mmu_status = lambda: {'gate_material': materials,
+                                   'gate_temperature': temps}
+        return cal._slot_temp(slot)
+
+    def test_known_material_ignores_the_default_temperature(self):
+        self.assertEqual(self.slot_temp(['PETG', '', '', ''], [200] * 4),
+                         (('PETG', 240), None))
+
+    def test_material_case_and_spaces(self):
+        self.assertEqual(self.slot_temp([' petg '], [200])[0][1], 240)
+
+    def test_no_material_is_refused(self):
+        mt, err = self.slot_temp(['', '', '', ''], [200] * 4)
+        self.assertIsNone(mt)
+        self.assertIn("slot 1 has no material set", err)
+
+    def test_other_material_uses_the_slot_temperature(self):
+        self.assertEqual(self.slot_temp(['PC'], [270]), (('PC', 270), None))
+
+    def test_other_material_without_a_temperature_is_refused(self):
+        mt, err = self.slot_temp(['PC'], [0])
+        self.assertIsNone(mt)
+        self.assertIn("no nozzle temperature", err)
