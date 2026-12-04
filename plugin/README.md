@@ -17,8 +17,15 @@ AD5X IFS on Kiln OS, in place of Kiln's own `[ifs]` driver.
   first, so Kiln OS's purge, brush and mesh use the right filament.
 - **AD5X purge box:** every tool change, also in a print: purge, cooling
   dwell, box-edge scrape and brush.
-- **Kiln names:** `T0`-`T3`, `IFS_LOAD`, `IFS_UNLOAD`, `IFS_SWAP` and
-  `IFS_SELECT` run the Happy Hare commands.
+- **Hand release:** after an unload the selector cam moves off the slot, so a
+  strand can be pulled out by hand. `IFS_RELEASE` (or `MMU_RELEASE`) does the
+  same at any time; the cam grips again before the IFS moves filament.
+- **Eject all:** `IFS_EJECT_ALL` unloads the toolhead and pulls every slot's
+  strand back past the gear, loose in its inlet, to replace all four spools.
+- **No heating to unload:** the toolhead cutter cuts cold filament, and the cut
+  strand comes out with the IFS and extruder together. Only loading heats.
+- **Kiln names:** `T0`-`T3`, `IFS_LOAD`, `IFS_UNLOAD`, `IFS_SWAP`,
+  `IFS_SELECT` and `IFS_RELEASE` run the Happy Hare commands.
 
 ## Needs
 

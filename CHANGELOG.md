@@ -8,6 +8,15 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 **Happy Hare 4.2.0.** The plugin moves from Happy Hare v4.1.0 to v4.2.0 (upstream's release notes:
 [moggieuk/Happy-Hare](https://github.com/moggieuk/Happy-Hare/releases)), with the AD5X IFS changes carried over.
 
+- **Unloading doesn't heat the nozzle.** The toolhead cutter cuts cold filament, and the cut strand
+  comes out with the IFS and the extruder pulling together. After a cut on a cold nozzle, Happy Hare
+  pulls back 15 mm and checks the slot's wheel: if the strand moved, it unloads without heating; if not,
+  it heats and unloads as before. Loading still heats, for the purge.
+- **The IFS lets go after an unload.** The selector cam moves half a slot off the slot it unloaded, so
+  the strand can be pulled out by hand, and grips again before the IFS next moves filament.
+  `IFS_RELEASE` (or `MMU_RELEASE`) releases it at any time.
+- **`IFS_EJECT_ALL`** unloads the toolhead and pulls every slot's strand back past the gear, loose in its
+  inlet, to replace all four spools.
 - **Each IFS slot has its own encoder.** The four stall wheels (a Hall sensor on a magnet wheel the
   filament turns) used to be one encoder that switched wheels with the selected slot. Each is now its
   own encoder, `ifs_encoder_0` … `ifs_encoder_3`, with its own count and calibration. A slot change
