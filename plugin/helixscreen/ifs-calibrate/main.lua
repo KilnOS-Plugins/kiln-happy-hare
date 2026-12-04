@@ -16,6 +16,8 @@ local step_text = helix.subject.string("step_text", "")
 local hint_text = helix.subject.string("hint_text", "")
 local start_text = helix.subject.string("start_text", "Calibrate")
 local ui_state = helix.subject.int("ui_state", 0)
+local mat_text = helix.subject.string("mat_text", "")
+local mat_temps_text = helix.subject.string("mat_temps_text", "")
 
 local scene = helix.canvas("scene")
 local badge = helix.canvas("badge")
@@ -547,7 +549,7 @@ if has_demo and type(demo) == "table" then
 else
     helix.moonraker.subscribe({
         ifs_calibrate = true,
-        mmu = {"gate_status", "gate", "filament_pos"},
+        mmu = {"gate_status", "gate", "filament_pos", "gate_material", "gate_temperature"},
         extruder = {"temperature", "target"},
     }, on_status)
 end
@@ -565,20 +567,177 @@ end
 
 helix.ui.on("open", function() open() end)
 
+-------------------------------------------------------------------------------
+-- Materials: the calibration heats the nozzle to the slot's material
+-- temperature and refuses a slot without one, so the screen asks first
+
+-- The same table as MATERIAL_TEMPS in extras/ifs_calibrate.py
+local MATERIAL_TEMPS = {PLA = 220, ["PLA-CF"] = 220, SILK = 220, PETG = 240,
+                        ["PETG-CF"] = 240, ABS = 250, ASA = 250, TPU = 230}
+
+local mat_dialog = nil   -- the open "Which filament?" dialog
+local mat_queue = nil    -- slots still to ask about, the first being asked
+local mat_then = nil     -- what runs once every slot has a material
+local mat_next = nil     -- after the dialog closes: "ask", "other" or nil
+
+local function slot_material(s)
+    local m = mmu.gate_material and mmu.gate_material[s + 1]
+    if type(m) == "string" and m:match("%S") then return m end
+    return nil
+end
+
+local function slot_temp(s)
+    local m = slot_material(s)
+    if not m then return nil end
+    local t = MATERIAL_TEMPS[m:upper():gsub("^%s+", ""):gsub("%s+$", "")]
+    if t then return t end
+    t = mmu.gate_temperature and mmu.gate_temperature[s + 1]
+    if type(t) == "number" and t >= 170 then return math.floor(t) end
+    return nil
+end
+
+local function slots_with_filament()
+    local out = {}
+    for i, v in ipairs(mmu.gate_status or {}) do
+        if v and v ~= 0 then out[#out + 1] = i - 1 end
+    end
+    return out
+end
+
+local function forget_materials()
+    mat_queue, mat_then, mat_next = nil, nil, nil
+end
+
+local ask_next
+
+local function mat_closed(how)
+    mat_dialog = nil
+    local nxt = mat_next
+    mat_next = nil
+    if nxt == "ask" then
+        ask_next()
+    elseif nxt == "other" then
+        local s = mat_queue and mat_queue[1]
+        if s == nil then return end
+        helix.ui.edit_text({
+            title = string.format("Slot %d material", s + 1), value = "", max_length = 16,
+            placeholder = "PC, PA, HIPS...",
+            validate = function(v)
+                if not v:match("^[%w%-_ ]+$") or not v:match("%w") then
+                    return false, "Letters, digits and - only"
+                end
+                return true
+            end,
+            on_accept = function(name)
+                name = name:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", "-"):upper()
+                helix.ui.edit_number({
+                    title = name .. " nozzle temperature", value = 230, min = 170, max = 320,
+                    decimals = 0, unit = "C", default = 230,
+                    on_accept = function(temp)
+                        if run(string.format("MMU_GATE_MAP GATE=%d MATERIAL=%s TEMP=%d QUIET=1", s, name, temp)) then
+                            mmu.gate_material = mmu.gate_material or {}
+                            mmu.gate_temperature = mmu.gate_temperature or {}
+                            mmu.gate_material[s + 1] = name
+                            mmu.gate_temperature[s + 1] = temp
+                            table.remove(mat_queue, 1)
+                            ask_next()
+                        else
+                            forget_materials()
+                        end
+                    end,
+                    on_cancel = forget_materials,
+                })
+            end,
+            on_cancel = forget_materials,
+        })
+    elseif how == "user" then
+        forget_materials()
+    end
+end
+
+ask_next = function()
+    if not mat_queue then return end
+    while mat_queue[1] ~= nil and slot_material(mat_queue[1]) do table.remove(mat_queue, 1) end
+    if mat_queue[1] == nil then
+        local f = mat_then
+        forget_materials()
+        -- After the dialog's fade, so the next dialog's backdrop doesn't catch it
+        if f then helix.timer.after(250, f) end
+        return
+    end
+    local s = mat_queue[1]
+    mat_text:set(string.format("Slot %d has filament but no material set. Which is it? "
+        .. "The nozzle heats to that material's temperature.", s + 1))
+    mat_temps_text:set("PLA, Silk, PLA-CF 220 C; PETG, PETG-CF 240 C; ABS, ASA 250 C; TPU 230 C")
+    mat_dialog = helix.ui.dialog("ifs-calibrate__material", {on_close = mat_closed})
+end
+
+-- Runs fn once every slot in slots has a material, asking for the missing ones
+local function with_materials(slots, fn)
+    if mat_queue then return end   -- already asking
+    mat_queue = {}
+    for _, s in ipairs(slots) do
+        if not slot_material(s) then mat_queue[#mat_queue + 1] = s end
+    end
+    mat_then = fn
+    ask_next()
+end
+
+helix.ui.on("pick", function(material)
+    local s = mat_queue and mat_queue[1]
+    if s == nil or not material then return end
+    if run(string.format("MMU_GATE_MAP GATE=%d MATERIAL=%s QUIET=1", s, material)) then
+        -- Until the status update arrives
+        mmu.gate_material = mmu.gate_material or {}
+        mmu.gate_material[s + 1] = material
+        table.remove(mat_queue, 1)
+        mat_next = "ask"
+    else
+        forget_materials()
+    end
+    if mat_dialog then mat_dialog:close() end
+end)
+
+helix.ui.on("pick_other", function()
+    mat_next = "other"
+    if mat_dialog then mat_dialog:close() end
+end)
+
+helix.ui.on("pick_cancel", function()
+    forget_materials()
+    if mat_dialog then mat_dialog:close() end
+end)
+
+local function slot_list(slots)
+    local parts = {}
+    for _, s in ipairs(slots) do
+        parts[#parts + 1] = string.format("slot %d %s %s C", s + 1, slot_material(s) or "?",
+                                          tostring(slot_temp(s) or "?"))
+    end
+    return table.concat(parts, ", ")
+end
+
 helix.ui.on("start", function()
     local ps = helix.printer.get("print_state")
     if ps == "printing" or ps == "paused" then
         helix.ui.toast("Not during a print", "warning")
         return
     end
-    helix.ui.confirm("Calibrate the IFS",
-        "Each slot with filament is loaded and purges about 100 mm into the box, with the nozzle hot. "
-        .. "Stay near the printer.", {
-            confirm_text = "Start",
-            on_confirm = function()
-                if run("IFS_CALIBRATE") then helix.sound.play("nav_forward") end
-            end,
-        })
+    local slots = slots_with_filament()
+    if #slots == 0 then
+        helix.ui.toast("No slot has filament: put filament in the slots first", "warning")
+        return
+    end
+    with_materials(slots, function()
+        helix.ui.confirm("Calibrate the IFS",
+            "The nozzle heats to each slot's material: " .. slot_list(slots) .. ". "
+            .. "Each slot is loaded and purges about 100 mm into the box. Stay near the printer.", {
+                confirm_text = "Start",
+                on_confirm = function()
+                    if run("IFS_CALIBRATE") then helix.sound.play("nav_forward") end
+                end,
+            })
+    end)
 end)
 
 helix.ui.on("abort", function()
@@ -586,9 +745,12 @@ helix.ui.on("abort", function()
 end)
 
 helix.ui.on("calibrate_slot", function(ctx)
-    if run("IFS_CALIBRATE SLOTS=" .. tostring(ctx.slot)) then
-        if not (overlay and overlay:is_open()) then open() end
-    end
+    local slot = ctx.slot
+    with_materials({slot}, function()
+        if run("IFS_CALIBRATE SLOTS=" .. tostring(slot)) then
+            if not (overlay and overlay:is_open()) then open() end
+        end
+    end)
 end)
 
 helix.ui.on("can_calibrate_slot", function(ctx)
