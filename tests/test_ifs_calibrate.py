@@ -20,8 +20,15 @@ def signal(pos, shape):
         s = math.sin(2*math.pi*ph + 0.6*math.sin(2*math.pi*ph)); s = max(min(s*1.3, 1), -0.8)
     return 0.67 + 0.15*s
 
-def run(v, length=100., shape='sine', noise=0.002, ecc=0.0, accel=100., dt=0.02, t0=None, seed=1):
+def run(v, length=100., shape='sine', noise=0.002, ecc=0.0, accel=100., dt=0.02, t0=None, seed=1, jitter=0.0):
     rnd = random.Random(seed); t = 0.; samples = []
+    # jitter: the strand's place at the wheel wanders by this many mm (std),
+    # a new random offset each turn, interpolated between: turn-to-turn
+    # variation like the printers' (1-2 %% at 0.1 mm)
+    offs = [rnd.gauss(0, jitter) for _ in range(int(length / 10.53) + 4)]
+    def wander(p):
+        k = p / 10.53; i = int(k); f = k - i
+        return offs[i] * (1 - f) + offs[i + 1] * f
     tacc = v/accel; T = length/v + tacc
     pos0 = rnd.uniform(0, 10.53) if t0 is None else t0
     while t < T + 0.5:
@@ -30,7 +37,7 @@ def run(v, length=100., shape='sine', noise=0.002, ecc=0.0, accel=100., dt=0.02,
         elif t < T: tt = T - t; p = length - 0.5*accel*tt*tt
         else: p = length
         # eccentric wheel: the angle runs ahead/behind within each turn
-        wp = p + ecc*math.sin(2*math.pi*(p+pos0)/10.53)
+        wp = p + ecc*math.sin(2*math.pi*(p+pos0)/10.53) + (wander(max(p, 0.)) if jitter else 0.)
         samples.append((t, signal(wp+pos0, shape) + rnd.gauss(0, noise)))
         t += dt
     return ic.wheel_period(samples, noise)
@@ -53,6 +60,68 @@ class T(unittest.TestCase):
         with self.assertRaises(ic.MeasureError): ic.wheel_period([(i*0.02, 0.6) for i in range(500)])
     def test_short(self):
         with self.assertRaises(ic.MeasureError): run(3.0, length=40.)
+class Uncertainty(unittest.TestCase):
+    """The period's reported error must match the scatter it really has."""
+
+    def scatter(self, length, jitter):
+        true = 10.53 / 3.0
+        errs, reported = [], []
+        for seed in range(40):
+            r = run(3.0, length=length, jitter=jitter, seed=seed)
+            errs.append(r['period'] / true - 1.)
+            reported.append(r['rel_se'])
+        m = sum(errs) / len(errs)
+        sd = math.sqrt(sum((e - m) ** 2 for e in errs) / (len(errs) - 1))
+        return sd, sum(reported) / len(reported), max(abs(e) for e in errs)
+
+    def test_reported_error_matches_the_scatter(self):
+        for length in (100., 200.):
+            sd, rep, _ = self.scatter(length, 0.11)
+            self.assertTrue(0.6 < sd / rep < 1.6, (length, sd, rep))
+
+    def test_longer_runs_are_tighter(self):
+        sd100, _, _ = self.scatter(100., 0.11)
+        sd200, _, _ = self.scatter(200., 0.11)
+        self.assertLess(sd200, sd100 / 2.)
+
+
+def _r(f, se):
+    return {'frequency': f, 'rel_se': se}
+
+
+class Combine(unittest.TestCase):
+    EXT = _r(0.2645, 0.0008)
+
+    def test_agreeing_runs(self):
+        back = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2831, 0.0008)]
+        ratio, err = ic.combine(self.EXT, back, _r(0.2838, 0.002))
+        self.assertAlmostEqual(ratio, 0.28333 / 0.2645, delta=0.0005)
+        self.assertLess(err, ic.MAX_SE)
+
+    def test_a_run_off_the_others_is_refused(self):
+        back = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2900, 0.0008)]
+        with self.assertRaises(ic.MeasureError):
+            ic.combine(self.EXT, back, _r(0.2838, 0.002))
+
+    def test_forward_unlike_back_is_refused(self):
+        back = [_r(0.2833, 0.0008), _r(0.2836, 0.0008), _r(0.2831, 0.0008)]
+        with self.assertRaises(ic.MeasureError) as cm:
+            ic.combine(self.EXT, back, _r(0.2900, 0.002))
+        self.assertIn("forward and back", str(cm.exception))
+
+    def test_noisy_runs_may_differ_more(self):
+        # The printer 1 slot 3 case: 0.65 % apart at about 0.3 % each is
+        # within their errors, and the average is good to about 0.2 %
+        back = [_r(0.28358, 0.003), _r(0.28495, 0.003), _r(0.28542, 0.003)]
+        ratio, err = ic.combine(self.EXT, back, _r(0.2850, 0.004))
+        self.assertAlmostEqual(err, 0.002, delta=0.0003)
+
+    def test_imprecise_runs_are_flagged(self):
+        back = [_r(0.2833, 0.008), _r(0.2836, 0.008), _r(0.2831, 0.008)]
+        ratio, err = ic.combine(self.EXT, back, _r(0.2838, 0.008))
+        self.assertGreater(err, ic.MAX_SE)
+
+
 if __name__ == "__main__":
     unittest.main()
 

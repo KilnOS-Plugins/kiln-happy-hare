@@ -51,10 +51,10 @@ local PHASE_HINT = {
     starting = "Getting ready.",
     heating = "Heating the nozzle for the purge.",
     loading = "Loading the slot to the nozzle.",
-    pulling = "The cam lets go and the extruder alone pulls the filament at 3 mm/s, while the slot's wheel is timed.",
+    pulling = "The cam lets go and the extruder alone pushes 200 mm through the nozzle at 3 mm/s, while the slot's wheel is timed.",
     cutting = "Cutting the filament and pulling it back to the IFS.",
     unloading = "Unloading the toolhead.",
-    gear = "The gear alone pushes the loose filament at the same speed, three times: the wheel must turn just as fast.",
+    gear = "The gear alone pulls the loose filament back 200 mm at the same speed, three times, then pushes it 100 mm: both ways must agree.",
     bowden = "Measuring the tube from the IFS to the extruder.",
     checking = "Gear and extruder together: they should now move the same.",
     done = "Done. The gear feeds as much as the extruder uses.",
@@ -120,6 +120,9 @@ local function update_table()
             local vs, rd = "--", "--"
             if r.ratio then
                 vs = string.format("%+.2f%%", (r.ratio - 1) * 100)
+                if r.uncertainty then
+                    vs = vs .. string.format(" +/- %.2f%%", r.uncertainty * 100)
+                end
             elseif r.error then
                 vs = r.error
             end
@@ -731,7 +734,7 @@ helix.ui.on("start", function()
     with_materials(slots, function()
         helix.ui.confirm("Calibrate the IFS",
             "The nozzle heats to each slot's material: " .. slot_list(slots) .. ". "
-            .. "Each slot is loaded and purges about 100 mm into the box. Stay near the printer.", {
+            .. "Each slot is loaded and purges about 210 mm into the box. Stay near the printer.", {
                 confirm_text = "Start",
                 on_confirm = function()
                     if run("IFS_CALIBRATE") then helix.sound.play("nav_forward") end
