@@ -157,3 +157,24 @@ class SlotTemp(unittest.TestCase):
         mt, err = self.slot_temp(['PC'], [0])
         self.assertIsNone(mt)
         self.assertIn("no nozzle temperature", err)
+
+
+class SaveSlot(unittest.TestCase):
+    """Each calibrated slot's measurement is kept for the screen."""
+
+    def test_record_is_one_parameter_and_merges(self):
+        import ast
+        sent = []
+        cal = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        cal.length = 200.
+        cal._variables = lambda: {ic.SLOTS_VAR: {'1': {'ratio': 1.07}}}
+        cal._run = sent.append
+        cal._save_slot(0, 1.04731, 0.00312, 4.7129)
+        cmd = sent[0]
+        self.assertTrue(cmd.startswith("SAVE_VARIABLE VARIABLE=%s VALUE=" % ic.SLOTS_VAR))
+        value = cmd.split("VALUE=", 1)[1]
+        self.assertNotIn(" VALUE", value)
+        saved = ast.literal_eval(value)
+        self.assertEqual(saved['1'], {'ratio': 1.07})
+        self.assertEqual(saved['0']['rd'], 4.7129)
+        self.assertEqual(saved['0']['error'], 0.00312)

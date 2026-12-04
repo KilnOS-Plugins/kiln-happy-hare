@@ -22,13 +22,14 @@ local mat_temps_text = helix.subject.string("mat_temps_text", "")
 local scene = helix.canvas("scene")
 local badge = helix.canvas("badge")
 local results = helix.ui.table("results", {
-    columns = {{title = "Slot", width = 18}, {title = "Gear vs extruder", width = 42},
+    columns = {{title = "Slot", width = 12}, {title = "Last correction", width = 52},
                {title = "Rotation distance"}},
 })
 
 -- Printer state
 local cal = nil          -- printer.ifs_calibrate, nil when the plugin isn't running
 local mmu = {}
+local vars = {}          -- printer.save_variables: Happy Hare's saved calibration
 local ext = {temperature = 0, target = 0}
 local warned = false
 local overlay = nil
@@ -93,10 +94,15 @@ local function update_words()
         headline:set("Not calibrated. Tap to calibrate.")
     end
     if st == "idle" then
+        local tube = ""
+        local bl = vars.mmu_ifs_bowden_lengths
+        if type(bl) == "table" and type(bl[1]) == "number" then
+            tube = string.format(" Tube length %.1f mm.", bl[1])
+        end
         if cal.calibrated and cal.calibrated ~= "" then
-            step_text:set("Calibrated " .. cal.calibrated .. ".")
+            step_text:set("Calibrated " .. cal.calibrated .. "." .. tube)
         else
-            step_text:set("The IFS isn't calibrated for Happy Hare yet.")
+            step_text:set("The IFS isn't fully calibrated for Happy Hare yet." .. tube)
         end
         hint_text:set(string.format("Put filament in the slots to calibrate. The nozzle heats, and each slot "
             .. "purges about %d mm into the box. A few minutes per slot.", math.floor(cal.length or 100)))
@@ -111,26 +117,34 @@ local function update_words()
     start_text:set(st == "done" and "Calibrate again" or (st == "idle" and "Calibrate" or "Try again"))
 end
 
+local function correction(ratio, err)
+    local t = string.format("%+.2f%%", (ratio - 1) * 100)
+    if err then t = t .. string.format(" +/- %.2f%%", err * 100) end
+    return t
+end
+
+-- Each slot: this run's result while it has one, else the last saved
+-- (ifs_hh_slots, written by IFS_CALIBRATE) and Happy Hare's saved
+-- rotation_distance: the calibration as it stands, without measuring
 local function update_table()
     local rows = {}
     local res = cal and cal.results or {}
+    local rds = vars.mmu_ifs_gear_rotation_distances or {}
+    local recs = vars.ifs_hh_slots or {}
     for s = 0, 3 do
-        local r = res[tostring(s)]
-        if r then
-            local vs, rd = "--", "--"
-            if r.ratio then
-                vs = string.format("%+.2f%%", (r.ratio - 1) * 100)
-                if r.uncertainty then
-                    vs = vs .. string.format(" +/- %.2f%%", r.uncertainty * 100)
-                end
-            elseif r.error then
-                vs = r.error
-            end
-            if r.rd then
-                rd = string.format("%s -> %s", tostring(r.rd_before or "?"), tostring(r.rd))
-            end
-            rows[#rows + 1] = {key = tostring(s), tostring(s + 1), vs, rd}
+        local r = res[tostring(s)] or {}
+        local rec = recs[tostring(s)]
+        local vs, rd = "not measured", "--"
+        if type(rds[s + 1]) == "number" then rd = string.format("%.4f", rds[s + 1]) end
+        if r.ratio then
+            vs = correction(r.ratio, r.uncertainty) .. " (now)"
+            if r.rd then rd = string.format("%s -> %s", tostring(r.rd_before or "?"), tostring(r.rd)) end
+        elseif r.error then
+            vs = r.error
+        elseif type(rec) == "table" and rec.ratio then
+            vs = correction(rec.ratio, rec.error) .. " (" .. tostring(rec.date or "?") .. ")"
         end
+        rows[#rows + 1] = {key = tostring(s), tostring(s + 1), vs, rd}
     end
     results:set_rows(rows)
 end
@@ -503,6 +517,7 @@ local function on_status(status, snapshot)
     if snapshot then
         cal = status.ifs_calibrate
         mmu = status.mmu or {}
+        vars = (status.save_variables or {}).variables or {}
         ext = status.extruder or {}
     else
         if status.ifs_calibrate then
@@ -510,6 +525,9 @@ local function on_status(status, snapshot)
             for k, v in pairs(status.ifs_calibrate) do cal[k] = v end
         end
         if status.mmu then for k, v in pairs(status.mmu) do mmu[k] = v end end
+        if status.save_variables and status.save_variables.variables then
+            vars = status.save_variables.variables
+        end
         if status.extruder then for k, v in pairs(status.extruder) do ext[k] = v end end
     end
     local st = cal and cal.state
@@ -528,7 +546,8 @@ local function on_status(status, snapshot)
         end
         last_state = st
     end
-    if status.ifs_calibrate == nil or (status.ifs_calibrate and status.ifs_calibrate.results) then
+    if status.ifs_calibrate == nil or (status.ifs_calibrate and status.ifs_calibrate.results)
+            or status.save_variables then
         update_table()
     end
     update_words()
@@ -554,6 +573,7 @@ else
         ifs_calibrate = true,
         mmu = {"gate_status", "gate", "filament_pos", "gate_material", "gate_temperature"},
         extruder = {"temperature", "target"},
+        save_variables = {"variables"},
     }, on_status)
 end
 

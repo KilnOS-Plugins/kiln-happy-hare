@@ -79,12 +79,14 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import json
 import logging
 import math
 import time
 
 ENCODER = 'mmu_encoder ifs_encoder_%d'
 CAL_VAR = 'ifs_hh_calibrated'
+SLOTS_VAR = 'ifs_hh_slots'   # per slot: the last saved gear measurement
 GEAR_REPEATS = 3           # gear runs, each after a fast pull back
 CHECK_LEN = 100.           # mm, the synced check's run
 AGREE_K = 3.               # runs must agree within K x their combined error
@@ -508,10 +510,24 @@ class IfsCalibrate:
                   % (100. * ratio,))
         res['rd_before'] = rd_before
         res['rd'] = self._gear_rd(slot)
+        self._save_slot(slot, ratio, err, res['rd'])
         self._set(progress=prog(1.), message="slot %d: the gear moved %.2f%% "
                   "(+/- %.2f%%) %s than set; rotation_distance %s -> %s" % (
                       slot + 1, abs(ratio - 1.) * 100., err * 100.,
                       "more" if ratio > 1. else "less", rd_before, res['rd']))
+
+    def _save_slot(self, slot, ratio, err, rd):
+        """Keep the slot's measurement in variables.cfg (SLOTS_VAR), so the
+        screen shows each slot's last calibration without measuring."""
+        slots = self._variables().get(SLOTS_VAR)
+        slots = dict(slots) if isinstance(slots, dict) else {}
+        slots[str(slot)] = {'ratio': round(ratio, 5), 'error': round(err, 5),
+                            'rd': rd, 'length': self.length,
+                            'date': time.strftime("%Y-%m-%d %H:%M")}
+        # JSON without spaces: one G-code parameter, read back as a dict
+        self._run("SAVE_VARIABLE VARIABLE=%s VALUE=%s" % (
+            SLOTS_VAR, json.dumps(slots, separators=(',', ':'),
+                                  sort_keys=True)))
 
     def _gear_rd(self, slot):
         rds = self._variables().get('mmu_ifs_gear_rotation_distances')
