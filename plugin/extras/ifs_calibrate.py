@@ -229,6 +229,7 @@ class IfsCalibrate:
         self.check = None
         self.slots = []
         self.abort = False
+        self.in_command = False
         self.snoozed = False
         self.work = None
         self.do_bowden = self.do_check = self.do_gears = 1
@@ -312,7 +313,12 @@ class IfsCalibrate:
         if self.abort:
             raise Abort()
         logging.info("ifs_calibrate: %s", script)
-        self.gcode.run_script(script)
+        if self.in_command:
+            # Inside a G-code command (IFS_WHEEL_TIME): it holds the G-code
+            # lock, which run_script would wait for forever
+            self.gcode.run_script_from_command(script)
+        else:
+            self.gcode.run_script(script)
         # Happy Hare reports most failures in its log and pauses rather
         # than raising: stop at once then
         st = self._mmu_status()
@@ -629,10 +635,13 @@ class IfsCalibrate:
         if abs(move) < 60.:
             raise gcmd.error("MOVE needs at least 60 mm either way")
         speed = gcmd.get_float('SPEED', SPEED, minval=0.5, maxval=20.)
+        self.in_command = True
         try:
             r = self._timed(slot, motor, speed, move)
         except MeasureError as e:
             raise gcmd.error(str(e))
+        finally:
+            self.in_command = False
         gcmd.respond_info(
             "IFS_WHEEL_TIME slot=%d motor=%s move=%.1f speed=%.2f "
             "frequency=%.6f rel_se=%.5f turns=%d cv=%.4f mm_per_turn=%.4f" % (
