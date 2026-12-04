@@ -606,8 +606,25 @@ class IfsCalibrate:
                            * 100., 2)
         self._set(message="check: the gear feeds %+.2f%% against the "
                   "extruder" % (self.check,))
+
+    def _final_unload(self):
+        """Unload what the check left in the toolhead, once, and make sure it
+        left: a strand jammed in the extruder (printer 1: the motor stalls
+        without an error) must not be reported as done, nor pulled at again."""
+        st = self._mmu_status()
+        if st.get('filament_pos', 0) == FILAMENT_UNLOADED and \
+                not (st.get('sensors') or {}).get('toolhead'):
+            return
+        slot = st.get('gate', -1)
         self._set(phase='unloading', progress=0.95, message="unloading")
         self._run("MMU_UNLOAD")
+        st = self._mmu_status()
+        if st.get('filament_pos', 0) != FILAMENT_UNLOADED or \
+                (st.get('sensors') or {}).get('toolhead'):
+            raise Exception(
+                "calibrated, but slot %d is still in the toolhead (the unload "
+                "didn't finish; filament_pos %s): clear it before printing. "
+                "It wasn't pulled at again" % (slot + 1, st.get('filament_pos')))
 
     def _work(self, eventtime):
         try:
@@ -625,13 +642,17 @@ class IfsCalibrate:
                     self._bowden(slot, k, len(done))
             if self.do_check and done:
                 self._check(done[0])
-            self._run("M104 S0")
+            # The measurements are saved and valid whatever the last unload
+            # does
             self._run("SAVE_VARIABLE VARIABLE=%s VALUE='\"%s\"'"
                       % (CAL_VAR, time.strftime("%Y-%m-%d")))
+            self._final_unload()
+            self._run("M104 S0")
             self.state = 'done'
             self._set(phase='done', progress=1., slot=-1,
                       message="done: %s" % (", ".join(
-                          "slot %d %s" % (s + 1, self.results[str(s)]['rd'])
+                          "slot %d %s" % (s + 1, self.results.get(str(s), {})
+                                          .get('rd', self._gear_rd(s)))
                           for s in done),))
         except Abort:
             self.state = 'aborted'

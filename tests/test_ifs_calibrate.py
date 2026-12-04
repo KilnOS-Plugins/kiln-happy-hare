@@ -180,3 +180,41 @@ class SaveSlot(unittest.TestCase):
         self.assertEqual(saved['1'], {'ratio': 1.07})
         self.assertEqual(saved['0']['rd'], 4.7129)
         self.assertEqual(saved['0']['error'], 0.00312)
+
+
+class FinalUnload(unittest.TestCase):
+    """The last unload is checked: a jammed strand fails the run, once."""
+
+    def cal(self, states):
+        c = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        seq = list(states)
+        c._mmu_status = lambda: seq.pop(0) if len(seq) > 1 else seq[0]
+        c.sent = []
+        c._run = c.sent.append
+        c._set = lambda **kw: None
+        return c
+
+    LOADED = {'filament_pos': 10, 'gate': 1, 'sensors': {'toolhead': True}}
+    UNLOADED = {'filament_pos': 0, 'gate': 1, 'sensors': {'toolhead': False}}
+
+    def test_unload_that_finishes(self):
+        c = self.cal([self.LOADED, self.UNLOADED])
+        c._final_unload()
+        self.assertEqual(c.sent, ["MMU_UNLOAD"])
+
+    def test_jammed_strand_fails_without_pulling_again(self):
+        c = self.cal([self.LOADED, self.LOADED])
+        with self.assertRaises(Exception) as cm:
+            c._final_unload()
+        self.assertIn("slot 2 is still in the toolhead", str(cm.exception))
+        self.assertEqual(c.sent, ["MMU_UNLOAD"])
+
+    def test_sensor_still_triggered_counts_as_stuck(self):
+        c = self.cal([self.LOADED, {'filament_pos': 0, 'gate': 1, 'sensors': {'toolhead': True}}])
+        with self.assertRaises(Exception):
+            c._final_unload()
+
+    def test_nothing_loaded_sends_nothing(self):
+        c = self.cal([self.UNLOADED])
+        c._final_unload()
+        self.assertEqual(c.sent, [])
