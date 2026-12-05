@@ -17,6 +17,25 @@ What changed for people using the plugin. A release's notes on GitHub come from 
   `IFS_RELEASE` (or `MMU_RELEASE`) releases it at any time.
 - **`IFS_EJECT_ALL`** unloads the toolhead and pulls every slot's strand back past the gear, loose in its
   inlet, to replace all four spools.
+- **IFS calibration: `IFS_CALIBRATE`.** Each slot's gear is matched to the extruder, so synced
+  printing no longer feeds 5-7 % more filament than the extruder uses. For each slot with filament:
+  the nozzle heats to the slot's material temperature, the extruder alone pushes 200 mm through the
+  nozzle while the slot's wheel is timed, then the gear alone pushes the cut strand 200 mm three
+  times; the speed ratio corrects the slot's rotation distance. A synced check ends the run. Each
+  result comes with its error (about +/-0.5 %; a run outside +/-0.8 % is refused and nothing is
+  saved). Until it has run once, each Klipper start reminds you. A slot needs its material set first
+  (the screen asks). `IFS_CALIBRATE SLOTS=0,2` calibrates some slots; `BOWDEN=1` also runs Happy
+  Hare's tube measurement, off by default (it feeds from the gate, but an IFS strand parks near the
+  toolhead).
+- **A calibration screen** (HelixScreen): the IFS at work, animated, one line of status with an info
+  button for the details, each slot's saved correction, rotation distance and tube length. Start
+  it from its home-screen tile or a filament slot's menu ("Calibrate slot"). It needs a Kiln OS
+  with HelixScreen plugins (plugin API 1.14, coming); without it, run `IFS_CALIBRATE` from the
+  console or the prompt Klipper shows.
+- **Sane defaults before calibrating.** The gear's rotation distance is 4.774 (the average of
+  calibrated slots; 4.5 fed 5-7 % too much), and a slot without a measured tube gets 600 mm, on
+  the short side of the AD5X's tubes. A saved value is never overwritten.
+- **A tube length per slot.** The four tubes are cut separately, so each slot keeps its own length.
 - **Each IFS slot has its own encoder.** The four stall wheels (a Hall sensor on a magnet wheel the
   filament turns) used to be one encoder that switched wheels with the selected slot. Each is now its
   own encoder, `ifs_encoder_0` … `ifs_encoder_3`, with its own count and calibration. A slot change
@@ -64,6 +83,13 @@ What changed for people using the plugin. A release's notes on GitHub come from 
     has no room for that above the combiner. It now pulls the strand back first, calibrates over
     200 mm (at most what keeps the strand in the wheel), and returns it to its park. With the
     tool loaded it refuses: unload first.
+  - **A cold cut is checked again after a restart.** After a Klipper restart (or with the cam
+    released after the cut), the unload pulled with the extruder alone against a cam that could
+    still hold the strand, skipped the cold-cut check and heated to the slot's default 200 C. It now
+    grips first and pulls with gear and extruder together.
+  - **Calibrating one slot no longer shrinks every slot's tube length.** Saving a slot's gear
+    rotation distance rescaled the shared tube length by that slot's change; four slots in a row
+    took 580 mm to 458 mm.
   - Happy Hare's error, auto-home and post-preload macros are defined, so an MMU error no longer
     also logs `Unknown command:"_MMU_ERROR"`.
   - mmu.log no longer writes every line twice after a Klipper restart.
@@ -74,7 +100,9 @@ first start, once, and never over a slot's own value. The wheels are the same pa
 enough. For a slot's own value: unload the tool (`MMU_UNLOAD`), select the slot
 (`MMU_SELECT GATE=n`) and run `MMU_CALIBRATE_ENCODER`.
 
-Tested on Kiln OS v1.0.0.
+**Then:** run the IFS calibration once (Klipper reminds you at start-up).
+
+Tested on Kiln OS v1.0.0 and v1.2.0-rc4.
 
 ## v4.1.0.5
 

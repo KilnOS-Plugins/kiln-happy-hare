@@ -232,6 +232,16 @@ class IfsCalibrate:
         self.default_length = config.getfloat('length', DEFAULT_LENGTH,
                                               minval=60., maxval=300.)
         self.length = self.default_length
+        # Before a tube is measured: Happy Hare has no default and treats a
+        # slot without one as uncalibrated. The IFS's tubes are about 600 mm,
+        # and a short value is the safe side (a load homes to the toolhead
+        # sensor after it)
+        self.default_tube = config.getfloat('default_tube_length', 600.,
+                                            minval=0.)
+        self.unit = config.get('unit', 'ifs')
+        self.seeded = []
+        self.printer.register_event_handler('klippy:connect',
+                                            self._seed_tubes)
         self.remind = config.getboolean('remind', True)
         self.state = 'idle'
         self.phase = 'idle'
@@ -542,6 +552,32 @@ class IfsCalibrate:
             logging.warning("ifs_calibrate: slot record not saved: %r", parsed)
             return
         self._run("SAVE_VARIABLE VARIABLE=%s VALUE=%s" % (SLOTS_VAR, value))
+
+    def _seed_tubes(self):
+        """Give an IFS without a measured tube length the default, staged in
+        Happy Hare's variables at connect (it reads them at ready). Never
+        overwrites a length that is there."""
+        if self.default_tube <= 0.:
+            return
+        machine = self.printer.lookup_object('mmu_machine', None)
+        variables = getattr(machine, 'var_manager', None)
+        if variables is None:
+            return
+        name = 'mmu_bowden_lengths'
+        lengths = variables.get(name, None, namespace=self.unit)
+        if isinstance(lengths, (list, tuple)) and any(
+                isinstance(x, (int, float)) and x > 0 for x in lengths):
+            return
+        n = len(lengths) if isinstance(lengths, (list, tuple)) and lengths \
+            else 4
+        variables.set(name, [self.default_tube] * n, namespace=self.unit,
+                      write=True)
+        if variables.get('mmu_bowden_home', None, namespace=self.unit) is None:
+            variables.set('mmu_bowden_home', 'none', namespace=self.unit,
+                          write=True)
+        self.seeded.append(variables.namespace(name, self.unit))
+        logging.info("ifs_calibrate: no tube length saved: %s = %s",
+                     self.seeded[-1], [self.default_tube] * n)
 
     def _gear_rd(self, slot):
         rds = self._variables().get('mmu_ifs_gear_rotation_distances')

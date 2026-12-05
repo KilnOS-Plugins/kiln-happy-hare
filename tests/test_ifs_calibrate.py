@@ -218,3 +218,40 @@ class FinalUnload(unittest.TestCase):
         c = self.cal([self.UNLOADED])
         c._final_unload()
         self.assertEqual(c.sent, [])
+
+
+class SeedTubes(unittest.TestCase):
+    """An IFS without a measured tube gets the default; a measured one is kept."""
+
+    class Vars:
+        def __init__(self, data):
+            self.data = data
+        def namespace(self, name, ns):
+            return name.replace('mmu_', 'mmu_%s_' % ns, 1)
+        def get(self, name, default, namespace=None):
+            return self.data.get(self.namespace(name, namespace), default)
+        def set(self, name, value, namespace=None, write=False):
+            self.data[self.namespace(name, namespace)] = value
+
+    def run_seed(self, data):
+        c = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        c.default_tube, c.unit, c.seeded = 600., 'ifs', []
+        v = self.Vars(data)
+        machine = type('M', (), {'var_manager': v})()
+        c.printer = type('P', (), {'lookup_object': lambda self, n, d=None: machine})()
+        c._seed_tubes()
+        return v.data
+
+    def test_nothing_saved_gets_the_default(self):
+        d = self.run_seed({})
+        self.assertEqual(d['mmu_ifs_bowden_lengths'], [600.] * 4)
+        self.assertEqual(d['mmu_ifs_bowden_home'], 'none')
+
+    def test_uncalibrated_gets_the_default(self):
+        d = self.run_seed({'mmu_ifs_bowden_lengths': [-1, -1, -1, -1]})
+        self.assertEqual(d['mmu_ifs_bowden_lengths'], [600.] * 4)
+
+    def test_measured_lengths_are_kept(self):
+        d = self.run_seed({'mmu_ifs_bowden_lengths': [612.3, -1, 598.0, 601.0],
+                           'mmu_ifs_bowden_home': 'none'})
+        self.assertEqual(d['mmu_ifs_bowden_lengths'], [612.3, -1, 598.0, 601.0])
