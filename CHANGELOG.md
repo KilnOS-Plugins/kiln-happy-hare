@@ -35,6 +35,17 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 - **Sane defaults before calibrating.** The gear's rotation distance is 4.774 (the average of
   calibrated slots; 4.5 fed 5-7 % too much), and a slot without a measured tube gets 600 mm, on
   the short side of the AD5X's tubes. A saved value is never overwritten.
+- **A fresh install loads.** Happy Hare refused to load until its own gear and encoder calibration
+  had run, so on a fresh install nothing loaded and `IFS_CALIBRATE` stopped at its first load
+  (`Loading slot 1 didn't complete`). `IFS_CALIBRATE` now stands in for those steps, and Happy
+  Hare's "Calibration steps are not complete" warning ends with what to run on the IFS.
+- **`IFS_CALIBRATE` says why it stopped.** When Happy Hare refuses a step without pausing, the
+  failure carries Happy Hare's own message instead of an internal state, and a calibration Happy
+  Hare would refuse doesn't start (or heat the nozzle).
+- **`IFS_CHECK`** prints one report: plugin, Happy Hare and IFS firmware versions, whether Happy
+  Hare will load, when `IFS_CALIBRATE` last ran, and each slot's inlet, material, gear, tube and
+  wheel reading, with any problem found. It only reads. Paste it when asking for help.
+- **Troubleshooting** in the README: the common errors, what they mean and what to do.
 - **A tube length per slot.** The four tubes are cut separately, so each slot keeps its own length.
 - **Each IFS slot has its own encoder.** The four stall wheels (a Hall sensor on a magnet wheel the
   filament turns) used to be one encoder that switched wheels with the selected slot. Each is now its

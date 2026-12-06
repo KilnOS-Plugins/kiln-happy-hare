@@ -56,6 +56,36 @@ PRINT_START BED=[bed_temperature_initial_layer_single] EXTRUDER=[nozzle_temperat
 
 Filament change G-code: `T[next_extruder]`. End G-code: `PRINT_END`.
 
+## Troubleshooting
+
+Happy Hare counts gates from 0: gate 0 is slot 1, gate 3 is slot 4.
+
+**`Calibration steps are not complete for MMU ifs`**, and nothing loads (or
+`IFS_CALIBRATE` stops at `Loading slot 1 didn't complete`).
+Happy Hare refuses to load until it has saved calibration values, and plugin
+versions before v4.1.0.6 / v4.2.0.1-rc6 don't tell it that `IFS_CALIBRATE`
+replaces those steps. Update the plugin, `RESTART`, then run `IFS_CALIBRATE`.
+
+**`Happy Hare isn't calibrated for this IFS yet: run IFS_CALIBRATE`**.
+A reminder at each Klipper start until `IFS_CALIBRATE` has run once. Without
+it the IFS feeds a few percent more than the extruder uses while printing.
+Set each slot's material first: the nozzle heats to its temperature.
+
+**`Gate N: the encoder saw no movement after feeding ...mm`**.
+The gear fed, but the slot's stall wheel didn't turn: the strand isn't
+gripped. Push it into the slot's inlet until the IFS takes it, and check that
+the spool turns freely. The wheel's reading is graphed as `ifs_spoolN_stall`
+in Fluidd: it swings while the strand moves.
+
+**`No filament detected at the entry sensor of gate N`**.
+The slot's inlet sensor sees no filament. Push the strand into the inlet
+until the slot shows as loaded, then try again.
+
+**Asking for help** (in the Kiln OS Discord's #happy-hare or an issue here):
+the exact error, what you were doing, the output of `IFS_CHECK` (versions,
+calibration and each slot in one report), and `klippy.log` and `mmu.log` from
+Fluidd > Logs, taken right after the problem.
+
 ## Limits
 
 - **The encoders are read on the host:** their counts arrive up to about
