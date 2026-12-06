@@ -128,6 +128,8 @@ class MmuFilamentMovement:
         if endstop not in SHARED_GATE_ENDSTOPS:
             return False
         if endstop == SENSOR_ENCODER:
+            # Also with an encoder per gate: the gate's own wheel says nothing about the merge
+            # downstream, which the loaded filament still occupies
             unit = self.mmu_unit(gate)
             return (self.filament_pos != FILAMENT_POS_UNLOADED
                     and self.gate_selected != gate
@@ -167,6 +169,271 @@ class MmuFilamentMovement:
         return OCCUPANCY_PRESENT if entry else OCCUPANCY_EMPTY
 
 
+    PRELOAD_STALL_STEP = 15.0   # Longest feed step (mm) while watching the encoder for a stall
+    PRELOAD_MIN_STEP = 5.0      # Shortest
+    PRELOAD_START_STEPS = 2     # steps without movement before giving up at the start
+    PRELOAD_FAST_FRACTION = 0.75 # of the bowden length, less the park margin: a fresh strand's fast feed
+    PRELOAD_FAST_STEP = 25.0    # Each fast-feed move (mm), checked on the encoder
+    PRELOAD_STILL_LIMIT = 50.0  # mm fed into a fresh strand that the encoder never sees move
+
+    def _preload_stall_step(self):
+        """
+        Three times the smallest movement the encoder reliably reports, within
+        PRELOAD_MIN_STEP..PRELOAD_STALL_STEP: an interpolating wheel sees a stall within a few
+        millimetres, a coarse one needs a step long enough to give several pulses.
+        """
+        fine = 3. * self.encoder().min_measurable() if self.has_encoder() else self.PRELOAD_STALL_STEP
+        return min(self.PRELOAD_STALL_STEP, max(self.PRELOAD_MIN_STEP, fine))
+
+    def _encoder_stall_endstop(self, gate):
+        """The gate's encoder stall endstop (an analog encoder), or None"""
+        if not self.has_encoder():
+            return None
+        stall = getattr(self.mmu_unit().encoder_for(gate), 'stall_endstop', None)
+        if stall is None or not self.drive(gate).has_endstop(stall.name):
+            return None
+        return stall
+
+    def _feed_until_stopped(self, gate, stall, feed_limit, at_stop_ok=False, further_limit=None):
+        """
+        _feed_until_stalled() in one move: home on the gate encoder's stall endstop, which ends
+        the move once the encoder stops following the gear. Same rules: a stall only counts once
+        the strand has been seen moving; with at_stop_ok no movement in the first
+        PRELOAD_START_STEPS steps is the stop, otherwise PRELOAD_STILL_LIMIT of it is an error;
+        still moving at feed_limit, it feeds on to further_limit. Returns the distance fed.
+        """
+        still = self.PRELOAD_START_STEPS * self._preload_stall_step() if at_stop_ok \
+            else self.PRELOAD_STILL_LIMIT
+        fed, limit = 0., feed_limit
+        while True:
+            stall.still_limit = still
+            actual, homed, _, _ = self.move_filament(
+                "Preload feed until stopped", limit - fed, homing_move=1,
+                endstop_name=stall.name, wait=True)
+            fed += actual
+            if homed and stall.reason == 'stall':
+                self.log_debug("Gate %d stopped after feeding %.1fmm" % (gate, fed))
+                return fed
+            if homed and stall.reason == 'still':
+                if at_stop_ok:
+                    self.log_debug("Gate %d was already at the stop (no movement in %.1fmm)" % (gate, fed))
+                    return fed
+                self.gate_maps.set_gate_status(gate, GATE_UNKNOWN)
+                self.set_filament_pos_state(FILAMENT_POS_UNKNOWN)
+                raise MmuError("Gate %d: the encoder saw no movement after feeding %.1fmm" % (gate, fed),
+                               hint="Check the gear grips the filament from gate %d" % gate)
+            if further_limit and further_limit > limit:
+                self.log_info("Gate %d's filament was further back than its park position, "
+                              "feeding on until it stops at the toolhead..." % gate)
+                limit, further_limit, still = further_limit, None, None
+                continue
+            break
+        self.gate_maps.set_gate_status(gate, GATE_UNKNOWN)
+        self.set_filament_pos_state(FILAMENT_POS_UNKNOWN)
+        raise MmuError("Gate %d did not stop at the toolhead within %.1fmm" % (gate, fed),
+                       hint="Check the bowden length for gate %d and that the toolhead path is occupied" % gate)
+
+    def _preload_fast_feed(self, gate, bowden_length, margin):
+        """
+        A fresh strand on a park_at_toolhead unit starts at the gear, and the combiner it stops
+        against is near the far end of its bowden: feed most of the way in PRELOAD_FAST_STEP
+        moves at load speed instead of _feed_until_stalled()'s short steps, each of which waits
+        for the encoder at a crawl. Up to PRELOAD_FAST_FRACTION of the bowden length less the
+        park margin, short of the combiner even when the calibrated length is 20% long. Each
+        move is checked, so a strand that was further in than expected pushes at most two moves
+        against the stop.
+
+        As in _feed_until_stalled(), a stall only counts once the strand has been seen moving
+        (any movement the encoder reliably reports): a tip that hasn't reached the encoder yet
+        reads as still. A move that stalls after that ends the fast feed at the stop.
+
+        Returns (distance fed, whether the strand was seen moving).
+        """
+        fast = bowden_length * self.PRELOAD_FAST_FRACTION - margin
+        fed = 0.
+        seen_moving = False
+        while fast - fed > 0:
+            step = min(self.PRELOAD_FAST_STEP, fast - fed)
+            _, _, measured, _ = self.move_filament(
+                "Preload fast feed", step, wait=True, encoder_dwell=True)
+            fed += step
+            # A short reading right after none may be the tip reaching the encoder: the next
+            # move tells it from a stop
+            if seen_moving and measured < step / 2:
+                self.log_debug("Gate %d stalled during the fast feed after %.1fmm" % (gate, fed))
+                break
+            if measured >= self.PRELOAD_MIN_STEP / 2:
+                seen_moving = True
+        return fed, seen_moving
+
+    def _feed_until_stalled(self, gate, feed_limit, at_stop_ok=False, further_limit=None,
+                            seen_moving=False):
+        """
+        Feed the selected gate in _preload_stall_step() moves until the encoder measures less than
+        half a step: the strand has stopped against something (on a park_at_toolhead unit, the
+        combiner another gate occupies). Returns the distance fed.
+
+        A stall only counts once the strand has been seen moving, so a fresh strand whose tip
+        hasn't reached the encoder yet doesn't read as one. But with at_stop_ok (the gate is
+        parked: its tip is past the encoder and near the stop) no movement in the first
+        PRELOAD_START_STEPS steps means it is already at the stop, and that is the stall,
+        rather than grinding on.
+
+        further_limit: if the strand is still moving at feed_limit, it started further back
+        than expected (a parked strand pulled back by hand), so feed on up to this limit.
+
+        seen_moving: the strand is already known to move (after _preload_fast_feed()), so the
+        first step without movement is the stall.
+        """
+        step = self._preload_stall_step()
+        fed = 0.
+        moving = seen_moving
+        while True:
+            if fed >= feed_limit:
+                if not (moving and further_limit and further_limit > feed_limit):
+                    break
+                self.log_info("Gate %d's filament was further back than its park position, "
+                              "feeding on until it stops at the toolhead..." % gate)
+                feed_limit, further_limit = further_limit, None
+            _, _, measured, _ = self.move_filament(
+                "Preload feed until stall", step, wait=True, encoder_dwell=True)
+            fed += step
+            moving = measured >= step / 2
+            if moving:
+                seen_moving = True
+            elif seen_moving:
+                self.log_debug("Gate %d stalled after feeding %.1fmm" % (gate, fed))
+                return fed
+            elif at_stop_ok and fed >= step * self.PRELOAD_START_STEPS:
+                self.log_debug("Gate %d was already at the stop (no movement in %.1fmm)" % (gate, fed))
+                return fed
+        self.gate_maps.set_gate_status(gate, GATE_UNKNOWN)
+        self.set_filament_pos_state(FILAMENT_POS_UNKNOWN)
+        if not seen_moving:
+            raise MmuError("Gate %d: the encoder saw no movement after feeding %.1fmm" % (gate, fed),
+                           hint="Check the gear grips the filament from gate %d" % gate)
+        raise MmuError("Gate %d did not stop at the toolhead within %.1fmm" % (gate, fed),
+                       hint="Check the bowden length for gate %d and that the toolhead path is occupied" % gate)
+
+    PARKED_FURTHER_STEP = 50.0  # Homing step (mm) while feeding a parked strand from further back
+
+    def _home_to_toolhead_from_further(self, gate, fed, measured):
+        """
+        park_at_toolhead: a gate thought parked above the toolhead missed the toolhead sensor
+        within its homing distance. If the encoder saw the strand move freely all that way, it
+        was further back than its park position (pulled back by hand between tool changes), so
+        home on to the toolhead sensor in PARKED_FURTHER_STEP gear moves, each of which must
+        show movement, up to the whole bowden. A strand that didn't move is stuck, not further
+        back, and gets no further feed.
+
+        Returns (distance fed, homed).
+        """
+        u = self.mmu_unit()
+        if not (u.p.park_at_toolhead and gate >= 0 and self.has_encoder()) or measured < fed / 2:
+            return 0., False
+        limit = u.calibrator.get_bowden_length() * 1.2 + u.p.toolhead_homing_max - fed
+        self.log_info("Gate %d's filament was further back than its park position, "
+                      "feeding on to the toolhead sensor..." % gate)
+        extra = 0.
+        while extra < limit:
+            step = min(self.PARKED_FURTHER_STEP, limit - extra)
+            actual, homed, moved, _ = self.move_filament(
+                "Homing to toolhead sensor from further back", step,
+                motor="gear", homing_move=1, endstop_name=SENSOR_TOOLHEAD)
+            extra += actual
+            if homed:
+                self.log_debug("Gate %d reached the toolhead sensor %.1fmm further on" % (gate, extra))
+                return extra, True
+            if moved < step / 2:
+                break
+        return extra, False
+
+
+    def _preload_to_toolhead_park(self, pending=None):
+        """
+        Preload the selected gate to where an unload parks it on a park_at_toolhead unit:
+        toolhead_unload_safety_margin short of the toolhead sensor, so its next load only
+        has to home to that sensor.
+
+        The strand is always stopped by the toolhead, never by a feed distance:
+
+          - toolhead sensor clear: feed until it triggers, then back off the margin. The
+            distance travelled tunes the bowden length.
+          - another gate loaded: the shared sensor already reads filament and cannot see this
+            strand, so feed in short steps until the encoder (the IFS motion wheel) shows it
+            has stopped against the occupied combiner, then back off the margin.
+
+        The calibrated bowden length only bounds the feed (plus 20% and the toolhead homing
+        distance); reaching that bound is an error, not a park.
+        """
+        u = self.mmu_unit()
+        gate = self.gate_selected
+        th = u.toolhead_wrapper.p
+        sensor_offset = th.toolhead_extruder_to_nozzle - th.toolhead_sensor_to_nozzle
+        bowden_length = u.calibrator.get_bowden_length()
+        to_sensor = bowden_length + sensor_offset
+        margin = u.p.toolhead_unload_safety_margin
+
+        if self.sensor_manager.check_gate_sensor(SENSOR_ENTRY_PREFIX, gate) is False:
+            self.gate_maps.set_gate_status(gate, GATE_EMPTY)
+            raise MmuError("No filament detected at the entry sensor of gate %d" % gate)
+
+        toolhead_clear = self.sensor_manager.check_sensor(SENSOR_TOOLHEAD) is False
+        # Where the strand starts depends on how far it was pushed in: allow the same 20% that
+        # bowden autotune accepts
+        feed_limit = to_sensor * 1.2 + u.p.toolhead_homing_max
+        parked = self.gate_parked_at_toolhead[gate]
+        if parked:
+            # Already parked: the tip starts the park margin short of the toolhead, so the next
+            # stop is within the toolhead homing distance of that
+            feed_limit = margin + u.p.toolhead_homing_max
+        if not toolhead_clear and not self.has_encoder():
+            raise MmuError("Cannot preload gate %d while another gate is loaded: without an "
+                           "encoder nothing can tell when it reaches the toolhead" % gate)
+        with self.wrap_suspend_filament_monitoring(), self.wrap_suspend_insert_events():
+            self.set_filament_direction(DIRECTION_LOAD)
+            if toolhead_clear:
+                self.log_always("Preloading gate %d to the toolhead sensor..." % gate)
+                actual, homed, measured, _ = self.move_filament(
+                    "Preload homing to toolhead sensor",
+                    feed_limit,
+                    homing_move=1,
+                    endstop_name=SENSOR_TOOLHEAD,
+                )
+                if not homed and parked:
+                    extra, homed = self._home_to_toolhead_from_further(gate, actual, measured)
+                    actual += extra
+                if not homed:
+                    self.gate_maps.set_gate_status(gate, GATE_UNKNOWN)
+                    self.set_filament_pos_state(FILAMENT_POS_UNKNOWN)
+                    raise MmuError(
+                        "Filament from gate %d did not reach the toolhead sensor after moving %.1fmm"
+                        % (gate, actual),
+                        hint="Check the gate's bowden is clear, then MMU_RECOVER and MMU_PRELOAD GATE=%d" % gate
+                    )
+                u.calibrator.note_load_telemetry(gate, bowden_length, actual - sensor_offset, None)
+                self.move_filament("Parking above toolhead", -margin)
+            else:
+                self.log_always("Preloading gate %d until it stops at the toolhead..." % gate)
+                further = to_sensor * 1.2 + u.p.toolhead_homing_max
+                stall = self._encoder_stall_endstop(gate)
+                if stall is not None:
+                    self._feed_until_stopped(gate, stall, feed_limit, at_stop_ok=parked,
+                                             further_limit=further)
+                else:
+                    fast, moved = (0., False) if parked else self._preload_fast_feed(gate, bowden_length, margin)
+                    self._feed_until_stalled(gate, feed_limit - fast, at_stop_ok=parked,
+                                             further_limit=further - fast, seen_moving=moved)
+                self.move_filament("Parking above toolhead", -margin)
+            self.set_filament_pos_state(FILAMENT_POS_UNLOADED)
+
+        self.set_gate_parked_at_toolhead(gate, True)
+        self.gate_maps.set_gate_status(gate, GATE_AVAILABLE)
+        self.last_preloaded_gate = gate
+        self._check_pending_filament(gate, pending=pending)
+        self.log_always("Gate %d preloaded and parked above the toolhead" % gate)
+
+
     def _preload_gate(self, pending=None):
         """
         Preload filament at the selected gate, working entirely from the preload parameter
@@ -196,6 +463,13 @@ class MmuFilamentMovement:
                     # Ensure expected sync/grip state before macro
                     self.reset_sync_gear_to_extruder(False, force_grip=True)
                     self.wrap_gcode_command(self.p.post_preload_macro, exception=True, wait=True)
+
+        # park_at_toolhead (one bowden per gate up to a toolhead combiner, e.g. the AD5X IFS):
+        # preload to the gate's park position above the toolhead, not to a gate endstop
+        if self.mmu_unit().p.park_at_toolhead and self.sensor_manager.has_sensor(SENSOR_TOOLHEAD):
+            self._preload_to_toolhead_park(pending=pending)
+            run_post_preload_macro()
+            return
 
         # Explicitly sensorless preload is an open-loop operation. Keep it separate from the
         # established homing/NFC path below: there is no datum to validate, retry, scan from,
@@ -389,7 +663,7 @@ class MmuFilamentMovement:
             if not mark_empty_on_failure:
                 self.set_filament_pos_state(FILAMENT_POS_UNKNOWN)
                 self.gate_maps.set_gate_status(self.gate_selected, GATE_UNKNOWN)
-                raise MmuError(str(ee)) from ee
+                raise MmuError(str(ee), hint=getattr(ee, 'hint', None)) from ee
             raise
 
 
@@ -547,19 +821,21 @@ class MmuFilamentMovement:
             self.gate_maps.set_gate_status(gate, GATE_EMPTY)
             self.set_filament_pos_state(FILAMENT_POS_UNLOADED)
 
-        msg = "Couldn't pick up filament at gate"
+        msg = "Couldn't pick up filament at gate %d" % gate
         if profile.endstop == SENSOR_ENCODER:
             msg += " (encoder didn't report enough movement)"
         else:
-            msg += " (gate endstop didn't trigger)"
+            msg += " (gate endstop '%s' didn't trigger)" % profile.endstop
         if mark_empty_on_failure:
             msg += (f"\nGate marked as empty. Use "
                     f"'MMU_GATE_MAP GATE={gate} AVAILABLE=1' to reset")
+            hint = f"Load filament in gate {gate} or remap the tool, " + HINT_RELOAD
         elif empty:
-            raise MmuGateHomingMiss(msg)
+            raise MmuGateHomingMiss(msg, hint=f"Check gate {gate} has filament that reaches the gear")
         else:
             msg += "\nFilament position is uncertain. Check the path and recover before continuing."
-        raise MmuError(msg)
+            hint = f"Check the filament path at gate {gate}, " + HINT_RELOAD
+        raise MmuError(msg, hint=hint)
 
 
     def _park_at_gate(self, profile, label="unload"):
@@ -642,7 +918,7 @@ class MmuFilamentMovement:
                     self.log_trace_exit(f"_park_from_gate() => (homing_movement={homing_movement})")
                     return homing_movement
 
-                msg = "did not clear the encoder after moving %.1fmm" % homing_max
+                msg = "filament did not clear the encoder after moving %.1fmm" % homing_max
 
         else:  # Using mmu_shared_exit or mmu_exit_N sensor
 
@@ -661,9 +937,12 @@ class MmuFilamentMovement:
                 self.log_trace_exit(f"_park_from_gate() => (homing_movement={homing_movement})")
                 return homing_movement
 
-            msg = f"did not home to sensor '{profile.endstop}' after moving {homing_max:.1f}mm"
+            msg = f"filament did not clear sensor '{profile.endstop}' after moving {homing_max:.1f}mm"
 
-        raise MmuError("Failed to %s gate because %s" % (label, msg))
+        raise MmuError(
+            "Failed to %s %s: %s" % (label, self.gate_name(), msg),
+            hint=f"Check for filament stuck or tangled at {self.gate_name()}, " + HINT_RELOAD
+        )
 
 
     def _gate_nfc_reader(self, gate):
@@ -1288,11 +1567,13 @@ class MmuFilamentMovement:
                     wait=True,
                 )
             else:
-                # Blindly move the full distance
+                # Blindly move the full distance. No rewind: once out of the gear's grip it
+                # would keep pulling the filament off the gate and onto the spool
                 self.move_filament(
                     msg,
                     -u.p.gate_final_eject_distance,
                     wait=True,
+                    espooler=False,
                 )
         else:
             self.log_trace("No final eject, gate_final_eject_distance is 0")
@@ -1493,9 +1774,10 @@ class MmuFilamentMovement:
                     and not self.calibrating
                 ):
                     raise MmuError(
-                        f"Failed to load bowden. Perhaps filament is stuck in the gate. "
+                        f"Failed to load bowden from {self.gate_name()}. Perhaps filament is stuck in the gate. "
                         f"Gear moved {length:.1f}mm, "
-                        f"encoder measured {length - delta:.1f}mm."
+                        f"encoder measured {length - delta:.1f}mm.",
+                        hint=f"Check the spool for {self.gate_name()} turns freely and the filament isn't snagged, " + HINT_RELOAD
                     )
 
                 # Encoder based validation test
@@ -1785,8 +2067,10 @@ class MmuFilamentMovement:
             self.set_filament_pos_state(FILAMENT_POS_END_BOWDEN)
             distance = f"{homing_movement:.1f}mm" if homing_movement is not None else "unknown distance"
             raise MmuError(
-                f"Failed to reach extruder '{u.p.extruder_homing_endstop}' "
-                f"endstop after moving {distance}"
+                f"Filament from {self.gate_name()} did not reach extruder '{u.p.extruder_homing_endstop}' "
+                f"endstop after moving {distance}",
+                hint=f"Check for a jam in the {self.gate_name()} bowden or at the extruder entrance "
+                     "(or increase 'extruder_homing_max' if the bowden is longer), " + HINT_RELOAD
             )
 
         if measured > (homing_max * 0.8):
@@ -1893,6 +2177,13 @@ class MmuFilamentMovement:
                 # distance is then relative to the toolhead sensor, not the
                 # extruder gears/entrance.
                 if self.sensor_manager.check_sensor(SENSOR_TOOLHEAD):
+                    if not u.p.park_at_toolhead:
+                        raise MmuError(
+                            "Possible toolhead sensor malfunction - filament detected "
+                            "before it entered the extruder."
+                        )
+                    # park_at_toolhead (AD5X IFS): the gate's filament is parked just above
+                    # the toolhead, so it can already reach the toolhead sensor
                     self.log_debug("Filament already detected at toolhead sensor")
                     fhomed = True
                     actual = 0.0
@@ -1914,6 +2205,13 @@ class MmuFilamentMovement:
                         endstop_name=SENSOR_TOOLHEAD,
                     )
 
+                    # park_at_toolhead: a parked strand pulled back since its unload
+                    gate = self.gate_selected
+                    if (not fhomed and not extruder_only and gate >= 0
+                            and getattr(self, 'gate_parked_at_toolhead', [False] * self.num_gates)[gate]):
+                        extra, fhomed = self._home_to_toolhead_from_further(gate, actual, measured)
+                        actual += extra
+
                     if fhomed:
                         self.set_filament_pos_state(FILAMENT_POS_HOMED_TS)
                         # Bowden part of move is homing distance minus the distance between entrance and toolhead sensor
@@ -1931,10 +2229,17 @@ class MmuFilamentMovement:
                         else:
                             # For bypass its best to assume we didn't enter the extruder at all
                             self.set_filament_pos_state(FILAMENT_POS_UNLOADED)
-                        raise MmuError("Failed to reach toolhead sensor after moving %.1fmm" % actual)
+                        raise MmuError(
+                            "Filament from %s did not reach the toolhead sensor after moving %.1fmm" % (self.gate_name(), actual),
+                            hint=f"Check the extruder gears gripped the filament from {self.gate_name()} and the toolhead path isn't blocked, " + HINT_RELOAD
+                        )
 
             # Length may be reduced by previous unload in filament cutting use
-            # case. Ensure reduction is used only one time.
+            # case. Ensure reduction is used only one time. In a print, stops short by
+            # the park retraction that restoring the toolhead position will undo, else
+            # fills the nozzle and takes it up
+            unretract_on_restore = self.saved_toolhead_operation and self._in_print()
+            retracted = self.park_retracted_length() if unretract_on_restore else 0.
             d = (
                 u.toolhead_wrapper.p.toolhead_sensor_to_nozzle
                 if has_toolhead
@@ -1946,13 +2251,14 @@ class MmuFilamentMovement:
                 - u.extruder_wrapper.filament_remaining
                 - u.toolhead_wrapper.p.toolhead_residual_filament
                 - u.toolhead_wrapper.p.toolhead_ooze_reduction
-                - self.toolchange_retract,
+                - retracted,
                 0,
             )
 
             # -------------------------------------------------------------------------------
             # If possible validate we are actually in the extruder
             # -------------------------------------------------------------------------------
+            grip_validated = False
             if (
                 self.gate_selected != TOOL_GATE_BYPASS
                 and u.p.toolhead_entry_tension_test
@@ -1963,6 +2269,7 @@ class MmuFilamentMovement:
                     # Sensorless + proportional sensor: distinct grip-establish + extruder pull validation
                     overshoot = self._validate_extruder_load_proportional(length)
                     length -= overshoot
+                    grip_validated = overshoot > 0
 
                 elif self.sensor_manager.check_sensor(SENSOR_COMPRESSION): # None if no mmu_buffer
                     # If we have a compression sensor indicating compression we can
@@ -1975,6 +2282,7 @@ class MmuFilamentMovement:
                         actual, success = u.sync_feedback.adjust_filament_tension(use_gear_motor=False, max_move=max_range)
                         if success:
                             length -= actual
+                            grip_validated = True
                         else:
                             self.set_filament_pos_state(FILAMENT_POS_EXTRUDER_ENTRY) # But could also still be POS_IN_BOWDEN!
                             raise MmuError("Failed to load filament passed the extruder entrance (sync-feedback buffer didn't detect neutral tension)")
@@ -1989,9 +2297,14 @@ class MmuFilamentMovement:
                 else UNKNOWN_FILAMENT_COLOR
             )
             u.extruder_wrapper.set_filament_remaining(0., color)
+            if not unretract_on_restore:
+                self._set_park_retracted_length(0.)
+                self._persist_park_retraction()
 
             # Encoder based validation test to validate the filament was picked up by extruder.
-            # This runs if we are short of deterministic sensors and test makes sense
+            # This runs if we are short of deterministic sensors and test makes sense. If the buffer
+            # already confirmed grip only the no-movement test applies because buffer play can mask
+            # a shortfall
             if (
                 self.gate_selected != TOOL_GATE_BYPASS
                 and self.can_use_encoder()
@@ -2003,12 +2316,18 @@ class MmuFilamentMovement:
                     f"total delta: {delta:.1f}mm"
                 )
 
-                if measured < self.encoder().movement_min():
+                if measured < self.encoder().movement_min() and (
+                    not grip_validated or length > u.p.encoder_move_step_size
+                ):
                     raise MmuError(
                         "Move to nozzle failed (encoder didn't sense any "
                         "movement). Extruder may not have picked up "
-                        "filament or filament did not find homing sensor."
+                        "filament or filament did not find homing sensor.",
+                        hint=f"Check the extruder gears gripped the filament from {self.gate_name()}, " + HINT_RELOAD
                     )
+
+                elif grip_validated:
+                    self.log_debug("Skipping encoder shortfall check: extruder grip confirmed by sync-feedback buffer")
 
                 elif delta > length * (
                     u.p.toolhead_move_error_tolerance / 100.0
@@ -2021,7 +2340,8 @@ class MmuFilamentMovement:
                         "Move to nozzle failed (encoder didn't sense "
                         "sufficient movement). Extruder may not have "
                         "picked up filament or filament did not find "
-                        "homing sensor."
+                        "homing sensor.",
+                        hint=f"Check the extruder gears gripped the filament from {self.gate_name()}, " + HINT_RELOAD
                     )
 
             # Adjust filament tension
@@ -2163,7 +2483,34 @@ class MmuFilamentMovement:
 # UNLOAD EXTRUDER LOGIC
 # -----------------------------------------------------------------------------------------------------------
 
-    def _unload_extruder(self, extruder_only=False, validate=True):
+    def _cold_cut_freed(self, synced):
+        """
+        After a cut on a cold extruder, pull back one encoder step with the gear and extruder together: such a synced
+        move needs no heat, and the encoder only sees movement if the blade freed the filament from the cold nozzle
+
+        Args:
+            synced: Whether the extraction moves the gear with the extruder.
+
+        Returns:
+            bool: True when the filament moved, so the extraction can go on without heating.
+        """
+        if not synced:
+            self.log_info("Filament cut cold, but the extruder must pull it out alone: heating to unload")
+            return False
+        if not self.has_encoder():
+            self.log_info("Filament cut cold, but without an encoder the cut can't be confirmed: heating to unload")
+            return False
+        step = self.mmu_unit().p.encoder_move_step_size
+        with self.require_encoder():
+            _, _, measured, _ = self.move_filament("Checking the cold cut freed the filament", -step, motor="gear+extruder")
+        if measured >= self.encoder().movement_min():
+            self.log_info("Filament cut cold and free (encoder %.1fmm of %.1fmm): unloading without heating" % (measured, step))
+            return True
+        self.log_warning("Cold cut not confirmed (encoder %.1fmm of %.1fmm): heating to unload" % (measured, step))
+        return False
+
+
+    def _unload_extruder(self, extruder_only=False, validate=True, cut_fragment=0.):
         """
         Extract filament past extruder gear (to end of bowden). Assume that tip has already been formed
         and we are parked somewhere in the extruder either by slicer or by stand alone tip creation
@@ -2174,6 +2521,7 @@ class MmuFilamentMovement:
         Args:
             extruder_only: Whether only the extruder path should be moved without normal MMU synchronization.
             validate: Whether encoder-based validation should be performed during unload.
+            cut_fragment: Length cut off by this unload's tip cutting (0 if not cut). Sizes the missed cut check.
 
         Returns:
             tuple[bool, float, bool]: Sync state, Overshoot, entry datum established
@@ -2183,18 +2531,39 @@ class MmuFilamentMovement:
               extruder-entry sensor; False when its position was assumed or not used.
         """
         u = self.mmu_unit()
-        self.log_trace_entry(f"_unload_extruder(extruder_only={extruder_only}, validate={validate})")
+        self.log_trace_entry(
+            f"_unload_extruder(extruder_only={extruder_only}, validate={validate}, cut_fragment={cut_fragment})"
+        )
 
         overshoot = 0.
         entry_datum_established = False
+
+        # Distance of the filament end from the nozzle as set by tip forming/cutting (0 if no tip formed)
+        park_pos = min(
+            max(0., -self.drive().get_filament_position()),
+            u.toolhead_wrapper.p.toolhead_extruder_to_nozzle
+        )
+
         with self.wrap_action(ACTION_UNLOADING_EXTRUDER):
             self.log_debug("Extracting filament from extruder")
             self.set_filament_direction(DIRECTION_UNLOAD)
 
-            self._ensure_safe_extruder_temperature(wait=False)
-
-            # Starting assumption that reduces selector movement for type-a MMUs
+            # Starting assumption that reduces selector movement for type-a MMUs. A selector with a release
+            # position (the carriage itself grips, e.g. the AD5X IFS) grips again here, whether it released after
+            # the tip or cut or its grip state is unknown (restart, homing, motors off): the extruder alone would
+            # pull against a carriage that may still press the filament on the gear, and a cold cut can only be
+            # checked with the gear and extruder moving together
+            sel = self.selector()
+            if (not extruder_only and sel.get_filament_grip_state() != FILAMENT_DRIVE_STATE
+                    and getattr(getattr(sel, 'p', None), 'selector_release_offset', 0) > 0):
+                sel.filament_drive()
             synced = self.selector().get_filament_grip_state() == FILAMENT_DRIVE_STATE and not extruder_only
+
+            # The extruder sensor strategy below always pulls with the gear and extruder together
+            can_sync = synced or (self.sensor_manager.has_sensor(SENSOR_EXTRUDER_ENTRY) and not extruder_only)
+            cut_cold, self.cut_cold = self.cut_cold, False
+            if not (cut_cold and self._cold_cut_freed(can_sync)):
+                self._ensure_safe_extruder_temperature(wait=cut_cold)
             if synced:
                 speed = self.p.extruder_sync_unload_speed
                 motor = "gear+extruder"
@@ -2235,7 +2604,7 @@ class MmuFilamentMovement:
                         + u.p.toolhead_unload_safety_margin
                         - u.toolhead_wrapper.p.toolhead_residual_filament
                         - u.toolhead_wrapper.p.toolhead_ooze_reduction
-                        - self.toolchange_retract
+                        - self.park_retracted_length()
                     )
                     self.log_debug("Reverse homing up to %.1fmm off extruder sensor (synced) to exit extruder" % hlength)
                     actual, fhomed, _, _ = self.move_filament(
@@ -2248,7 +2617,10 @@ class MmuFilamentMovement:
                     entry_datum_established = fhomed
 
                 if not fhomed:
-                    raise MmuError("Failed to reach extruder entry sensor after moving %.1fmm" % actual)
+                    raise MmuError(
+                        "Filament did not clear the extruder entry sensor after moving %.1fmm" % actual,
+                        hint=f"Free filament from {self.gate_name()} stuck in the extruder (check the tip or cut), " + HINT_RELOAD
+                    )
 
                 # We don't need to validate and know exactly where end of filament is so true up
                 validate = False
@@ -2264,12 +2636,22 @@ class MmuFilamentMovement:
                         "toolhead, but the extruder sensor does not detect filament. "
                         "Possible sensor malfunction."
                     )
+
+                if entry_datum_established:
+                    self._check_unload_homing_distance(
+                        "extruder entry",
+                        abs(actual),
+                        u.toolhead_wrapper.p.toolhead_extruder_to_nozzle + u.toolhead_wrapper.p.toolhead_entry_to_extruder - park_pos,
+                        cut_fragment,
+                        buffer_slack=u.buffer.buffer_maxrange if u.has_buffer() else 0.,
+                    )
             else:
                 # -------------------------------------------------------------------------------
                 # NEXT BEST: With toolhead sensor we first home to toolhead sensor.
                 # Optionally synced
                 # -------------------------------------------------------------------------------
                 if self.sensor_manager.has_sensor(SENSOR_TOOLHEAD):
+                    actual = None
                     if not self.sensor_manager.check_sensor(SENSOR_TOOLHEAD):
                         self.log_warning(
                             "Warning: Filament was not detected in the extruder by the "
@@ -2283,7 +2665,7 @@ class MmuFilamentMovement:
                             + u.p.toolhead_unload_safety_margin
                             - u.toolhead_wrapper.p.toolhead_residual_filament
                             - u.toolhead_wrapper.p.toolhead_ooze_reduction
-                            - self.toolchange_retract
+                            - self.park_retracted_length()
                         )
                         self.log_debug(f"Reverse homing up to {hlength:.1f}mm off toolhead sensor{' (synced)' if synced else ''}")
                         actual, fhomed, _, _ = self.move_filament(
@@ -2295,12 +2677,23 @@ class MmuFilamentMovement:
                         )
 
                     if not fhomed:
-                        raise MmuError("Failed to reach toolhead sensor after moving %.1fmm" % actual)
+                        raise MmuError(
+                            "Filament did not clear the toolhead sensor after moving %.1fmm" % actual,
+                            hint=f"Free filament from {self.gate_name()} stuck in the extruder (check the tip or cut), " + HINT_RELOAD
+                        )
                     else:
                         validate = False
                         # We know exactly where end of filament is so true up
                         self.set_filament_pos_state(FILAMENT_POS_HOMED_TS)
                         self.drive().set_filament_position(-u.toolhead_wrapper.p.toolhead_sensor_to_nozzle)
+
+                        if actual is not None:
+                            self._check_unload_homing_distance(
+                                "toolhead",
+                                abs(actual),
+                                u.toolhead_wrapper.p.toolhead_sensor_to_nozzle - park_pos,
+                                cut_fragment,
+                            )
 
                 # -------------------------------------------------------------------------------
                 # Finish up with regular extruder exit movement. Optionally synced
@@ -2337,7 +2730,12 @@ class MmuFilamentMovement:
 
                     if self.sensor_manager.has_sensor(SENSOR_PROPORTIONAL):
                         # Use proportional sync-feedback buffer movement to validate success
-                        self._validate_extruder_unload_proportional()
+                        if not self._validate_extruder_unload_proportional():
+                            self._unload_test_failed(
+                                "Proportional unload validation suggests the extruder is still gripping the filament",
+                                hint=f"Free filament from {self.gate_name()} stuck in the extruder (check the tip or cut), " + HINT_RELOAD,
+                                warned=True
+                            )
 
                     elif self.can_use_encoder() and length > u.p.encoder_move_step_size:
                         # Encoder based validation test if it has high chance of being useful
@@ -2350,11 +2748,11 @@ class MmuFilamentMovement:
                         elif synced and delta > length * (u.p.toolhead_move_error_tolerance / 100.):
                             msg = "sufficient"
                         if msg:
-                            self.log_warning(
-                                f"Warning: Encoder not sensing {msg} movement during final extruder retraction move\n"
+                            self._unload_test_failed(
+                                f"Encoder not sensing {msg} movement during final extruder retraction move\n"
                                 "Concluding filament either stuck in the extruder, tip forming erroneously completely "
-                                "ejected filament or filament was not fully loaded\n"
-                                "Will attempt to continue..."
+                                "ejected filament or filament was not fully loaded",
+                                hint=f"Check filament from {self.gate_name()} isn't stuck in the extruder, " + HINT_RELOAD
                             )
 
                 # Finalize position and adjust for overshoot
@@ -2371,6 +2769,69 @@ class MmuFilamentMovement:
                 f"entry_datum_established={entry_datum_established})"
             )
             return synced, overshoot, entry_datum_established
+
+
+    def _unload_test_failed(self, msg, hint=None, warned=False):
+        """
+        Act on a failed extruder unload test according to 'toolhead_unload_test'
+
+        Args:
+            msg: Description of the failure.
+            hint: Recovery hint attached to the error when pausing.
+            warned: Whether the validation already logged its own warning.
+        """
+        if self.p.toolhead_unload_test == TOOLHEAD_UNLOAD_TEST_PAUSE:
+            raise MmuError(msg, hint=hint)
+        if not warned:
+            self.log_warning(f"Warning: {msg}\nWill attempt to continue...")
+
+
+    def _check_unload_homing_distance(self, sensor, actual, expected, cut_fragment, buffer_slack=0.):
+        """
+        Compare the distance reverse homing took to clear a toolhead sensor with the distance expected
+        from the tip forming/cutting park position. Moving much further suggests the tip was not cut
+        (filament longer by the cut fragment) or the extruder slipped during tip forming
+
+        Args:
+            sensor: Name of the sensor homed off, for messages.
+            actual: Distance moved before the sensor cleared (mm).
+            expected: Distance from the filament end to the sensor based on park position (mm).
+            cut_fragment: Length cut off by tip cutting, 0 if the tip was formed rather than cut (mm).
+            buffer_slack: Sync-feedback buffer travel that can absorb part of the move (mm).
+        """
+        u = self.mmu_unit()
+        overrun = actual - expected
+
+        if cut_fragment > 0:
+            # Uncut filament is longer by the fragment, so split the difference
+            threshold = cut_fragment / 2.
+            if cut_fragment < UNLOAD_MIN_CUT_FRAGMENT or threshold <= buffer_slack:
+                self.log_debug(
+                    f"Unload homing took {actual:.1f}mm to clear {sensor} sensor (expected {expected:.1f}mm). "
+                    f"Not checked because cut fragment of {cut_fragment:.1f}mm is too small to detect"
+                    f"{' with sync-feedback buffer travel of %.1fmm' % buffer_slack if buffer_slack else ''}"
+                )
+                return
+        else:
+            threshold = u.p.toolhead_unload_safety_margin + buffer_slack
+
+        self.log_debug(
+            f"Unload homing took {actual:.1f}mm to clear {sensor} sensor (expected {expected:.1f}mm, "
+            f"overrun {overrun:.1f}mm, threshold {threshold:.1f}mm)"
+        )
+        if self.p.toolhead_unload_test == TOOLHEAD_UNLOAD_TEST_DEFAULT or overrun <= threshold:
+            return
+
+        cause = (
+            f"The tip may not have been cut (cut fragment is {cut_fragment:.1f}mm)"
+            if cut_fragment > 0 else
+            "The extruder may have slipped during tip forming"
+        )
+        self._unload_test_failed(
+            f"Filament took {actual:.1f}mm to clear the {sensor} sensor, expected about {expected:.1f}mm. {cause}",
+            hint=("Check the cutter and for lost toolhead steps, " if cut_fragment > 0 else
+                  "Check the toolhead dimensions and tip forming, ") + HINT_RELOAD
+        )
 
 
 # PAUL
@@ -2451,6 +2912,11 @@ class MmuFilamentMovement:
         Returns:
             None. Performs the load workflow, updates state and telemetry, or raises MmuError on failure.
         """
+        with self._wrap_residual_heating(purge if not skip_extruder else PURGE_NONE):
+            self._load_sequence(bowden_move, skip_extruder, purge, extruder_only)
+
+
+    def _load_sequence(self, bowden_move, skip_extruder, purge, extruder_only):
         u = self.mmu_unit()
         self.movequeue_wait()
         u.calibrator.restore_gear_rd()
@@ -2482,6 +2948,7 @@ class MmuFilamentMovement:
 
         self.set_filament_direction(DIRECTION_LOAD)
         self.initialize_filament_position(dwell=None) # Reset measurement to 0
+        self._reset_step_unload_handoff()
         td1_token = None
         td1_mgr = self.mmu_unit().td1_manager if self.gate_selected >= 0 else None
         if td1_mgr is not None and not extruder_only and full and not skip_extruder:
@@ -2636,7 +3103,7 @@ class MmuFilamentMovement:
             msg = "Load of %.1fmm filament successful" % self.drive().get_filament_position()
             if self.can_use_encoder():
                 final_encoder_pos = self.get_encoder_distance(dwell=None)
-                not_seen = -(u.p.gate_parking_distance) + self.get_encoder_dead_space()
+                not_seen = self.get_encoder_dead_space(park=u.p.gate_parking_distance)
                 msg += " {1}(adjusted encoder: %.1fmm){0}" % (final_encoder_pos + not_seen)
             self.log_info(msg, color=True)
 
@@ -2646,6 +3113,7 @@ class MmuFilamentMovement:
                 self._check_pending_bypass()
             elif self.gate_selected >= 0:
                 self._spoolman_activate_spool(self.gate_spool_id[self.gate_selected])
+                self._refresh_spool_weight(self.gate_selected)
 
             # Deal with purging
             if purge == PURGE_SLICER and not skip_extruder:
@@ -2670,11 +3138,23 @@ class MmuFilamentMovement:
 
             if self.filament_pos == FILAMENT_POS_LOADED:
                 self.set_gate_parked_at_toolhead(self.gate_selected, True)
+
+            # Outside a print the load ends retracted to reduce ooze
+            if not skip_extruder and not self._in_print():
+                self._retract_after_standalone_load()
+
+            # After purging, including any purge in the post-load macro
+            if not skip_extruder:
+                u.extruder_wrapper.set_filament_material(
+                    self.gate_material[self.gate_selected] if self.gate_selected >= 0 else ""
+                )
+                self._end_residual_heating()
+
             td1_success = True
 
         except MmuError as ee:
             self._track_gate_statistics('load_failures', self.gate_selected)
-            raise MmuError("Load sequence failed because:\n%s" % (str(ee)))
+            raise ee.with_message("Load sequence failed because:\n%s" % (str(ee))) from ee
 
         finally:
             if td1_mgr is not None:
@@ -2693,6 +3173,30 @@ class MmuFilamentMovement:
 # -----------------------------------------------------------------------------------------------------------
 # UNLOAD SEQUENCE
 # -----------------------------------------------------------------------------------------------------------
+
+    def _reset_step_unload_handoff(self):
+        """
+        Forget the offsets the unload step commands hand to each other, so a later step never
+        applies one left over from an earlier or aborted unload.
+        """
+        self.step_unload_overshoot = 0.
+        self.step_unload_homing_buffer = 0.
+
+
+    def _refresh_spool_weight(self, gate):
+        """
+        Re-fetch the loaded spool from Spoolman so its remaining weight reflects filament used
+        since it was last loaded, ready for its next unload. Only needed when espooler power is
+        scaled by spool weight. The update arrives asynchronously, after the current toolchange.
+        """
+        if (
+            self.p.spoolman_support != SPOOLMAN_OFF
+            and gate >= 0 and self.gate_spool_id[gate] > 0
+            and self.has_espooler(gate)
+            and self.mmu_unit(gate).p.espooler_full_spool_power < 100
+        ):
+            self._spoolman_update_filaments([(gate, self.gate_spool_id[gate])])
+
 
     def unload_sequence(self, bowden_move=None, check_state=False, form_tip=None, extruder_only=False):
         """
@@ -2784,7 +3288,12 @@ class MmuFilamentMovement:
             # Tip forming ---------------------------------
             synced_extruder_unload = False
             park_pos = 0.
+            cut_fragment = 0.
             do_form_tip = form_tip if form_tip is not None else FORM_TIP_STANDALONE # Default to standalone
+            if do_form_tip == FORM_TIP_STANDALONE and not self._macro_name(self.p.form_tip_macro):
+                self.log_debug("Tip forming skipped because no 'form_tip_macro' is configured")
+                do_form_tip = FORM_TIP_NONE
+
             if do_form_tip == FORM_TIP_SLICER:
                 # Slicer was responsible for the tip, but the user must set the slicer_tip_park_pos
                 park_pos = self.p.slicer_tip_park_pos
@@ -2798,8 +3307,8 @@ class MmuFilamentMovement:
 
                 with self._wrap_track_time('form_tip'):
                     # Extruder only in runout case to give filament best chance to reach gear
-                    detected = self.form_tip_standalone(extruder_only=(extruder_only or runout))
-                    park_pos = self.drive().get_filament_position()
+                    detected, cut_fragment = self.form_tip_standalone(extruder_only=(extruder_only or runout))
+                    park_pos = -self.drive().get_filament_position()
 
                     # If handling runout warn if we don't see any filament near the gate
                     if runout and (
@@ -2822,22 +3331,38 @@ class MmuFilamentMovement:
                 and not extruder_only
             )
 
+            # A cut before the extruder leaves the filament end already past the extruder gears
+            tetn = u.toolhead_wrapper.p.toolhead_extruder_to_nozzle
+            cut_overshoot = park_pos - tetn if start_filament_pos == FILAMENT_POS_END_BOWDEN and park_pos > tetn else 0.
+
             if self.p.gcode_unload_sequence and calibrated:
                 self.log_debug("Calling external user defined unloading sequence macro")
-                self.wrap_gcode_command(
-                    "%s FILAMENT_POS=%d LENGTH=%.1f EXTRUDER_ONLY=%d PARK_POS=%.1f" % (
-                        self.p.unload_sequence_macro,
-                        start_filament_pos,
-                        bowden_move,
-                        extruder_only,
-                        park_pos
-                    ),
-                    exception=True
-                )
+                self.unload_cut_fragment = cut_fragment
+                self._reset_step_unload_handoff()
+                self.step_unload_overshoot = cut_overshoot
+                try:
+                    self.wrap_gcode_command(
+                        "%s FILAMENT_POS=%d LENGTH=%.1f EXTRUDER_ONLY=%d PARK_POS=%.1f CUT_FRAGMENT=%.2f" % (
+                            self.p.unload_sequence_macro,
+                            start_filament_pos,
+                            bowden_move,
+                            extruder_only,
+                            park_pos,
+                            cut_fragment
+                        ),
+                        exception=True
+                    )
+                finally:
+                    self.unload_cut_fragment = 0.
+                    self._reset_step_unload_handoff()
 
             elif extruder_only:
                 if start_filament_pos >= FILAMENT_POS_EXTRUDER_ENTRY:
-                    synced_extruder_unload,_,_ = self._unload_extruder(extruder_only=True, validate=do_form_tip == FORM_TIP_STANDALONE)
+                    synced_extruder_unload,_,_ = self._unload_extruder(
+                        extruder_only=True, validate=do_form_tip == FORM_TIP_STANDALONE, cut_fragment=cut_fragment
+                    )
+                elif cut_overshoot > 0:
+                    self.log_info("Filament was cut before the extruder. Remove the free filament end by hand")
                 else:
                     raise MmuError("Cannot unload extruder because filament not detected in extruder! (state: %s)" % start_filament_pos)
 
@@ -2845,7 +3370,7 @@ class MmuFilamentMovement:
                 raise MmuError("Cannot unload because already unloaded!")
 
             else:
-                ext_unload_overshoot = 0.
+                ext_unload_overshoot = cut_overshoot
                 extruder_entry_datum_established = False
                 if start_filament_pos >= FILAMENT_POS_EXTRUDER_ENTRY:
                     # Exit extruder, fast unload of bowden, then slow unload to gate
@@ -2854,7 +3379,8 @@ class MmuFilamentMovement:
                         ext_unload_overshoot,
                         extruder_entry_datum_established,
                     ) = self._unload_extruder(
-                        validate=do_form_tip == FORM_TIP_STANDALONE
+                        validate=do_form_tip == FORM_TIP_STANDALONE,
+                        cut_fragment=cut_fragment
                     )
 
                 if (
@@ -2930,14 +3456,13 @@ class MmuFilamentMovement:
             msg = "Unload of %.1fmm filament successful" % self.drive().get_filament_position()
             if self.can_use_encoder():
                 final_encoder_pos = self.get_encoder_distance(dwell=None)
-                not_seen = -(u.p.gate_parking_distance) + self.get_encoder_dead_space() + (u.p.toolhead_unload_safety_margin if not synced_extruder_unload else 0.)
+                not_seen = self.get_encoder_dead_space(park=u.p.gate_parking_distance) + (u.p.toolhead_unload_safety_margin if not synced_extruder_unload else 0.)
                 msg += " {1}(adjusted encoder: %.1fmm){0}" % (final_encoder_pos + not_seen)
             self.log_info(msg, color=True)
 
-            # Bypass active_filament is set at load (pending spool_id / tag metadata), so clear
-            # it once unloaded (real gates derive it from gate selection instead)
-            if self.gate_selected == TOOL_GATE_BYPASS:
-                self.active_filament = {}
+            # The bypass filament has gone (real gates keep theirs in the gate map)
+            if self.gate_selected == TOOL_GATE_BYPASS and self.bypass_filament:
+                self.set_bypass_filament({})
 
             if macros_and_track:
                 # Run POST_UNLOAD sequence macro
@@ -2954,7 +3479,7 @@ class MmuFilamentMovement:
 
         except MmuError as ee:
             self._track_gate_statistics('unload_failures', self.gate_selected)
-            raise MmuError("Unload sequence failed because:\n%s" % (str(ee)))
+            raise ee.with_message("Unload sequence failed because:\n%s" % (str(ee))) from ee
 
         finally:
             self._track_gate_statistics('unloads', self.gate_selected)
@@ -2981,7 +3506,9 @@ class MmuFilamentMovement:
             extruder_only: Whether only the extruder path should be moved without normal MMU synchronization.
 
         Returns:
-            bool: True when filament is believed to remain detected after tip forming; otherwise False.
+            tuple[bool, float]: Detected, Cut fragment
+              Detected: True when filament is believed to remain detected after tip forming; otherwise False.
+              Cut fragment: Length cut off and left in the toolhead when the macro reported a cut; otherwise 0.
         """
         u = self.mmu_unit()
         self.log_trace_entry(f"form_tip_standalone(extruder_only={extruder_only})")
@@ -3001,29 +3528,30 @@ class MmuFilamentMovement:
                 self.set_filament_pos_state(FILAMENT_POS_IN_BOWDEN)
 
             self.drive().set_filament_position(-u.toolhead_wrapper.p.toolhead_extruder_to_nozzle)
-            return False
+            return False, 0.
 
         macro_name = self._macro_name(self.p.form_tip_macro)
         gcode_macro = self.printer.lookup_object("gcode_macro %s" % macro_name, None)
         if gcode_macro is None:
             raise MmuError("Filament tip forming macro '%s' not found" % self.p.form_tip_macro)
 
-        with self.wrap_action(ACTION_CUTTING_TIP if self.has_toolhead_cutter else ACTION_FORMING_TIP):
-            self._ensure_safe_extruder_temperature(wait=True)
-            sync = self.reset_sync_gear_to_extruder(False if extruder_only else u.p.sync_form_tip, force_grip=True)
+        cut_cold = self.can_cut_cold()
+        self.cut_cold = False
+        with self.wrap_action(ACTION_CUTTING_TIP if self.has_toolhead_cutter or cut_cold else ACTION_FORMING_TIP):
+            if cut_cold:
+                # A blade cuts cold filament, so don't wait for heat; the extraction checks that the cut freed it
+                self.cut_cold = not self.toolhead.get_extruder().get_heater().can_extrude
+            else:
+                self._ensure_safe_extruder_temperature(wait=True)
+            # A cut before the extruder relies on the gear following the extruder's retract and pushback
+            before_extruder = self.cutter_before_extruder()
+            sync_intention = False if extruder_only else (True if before_extruder else u.p.sync_form_tip)
+            sync = self.reset_sync_gear_to_extruder(sync_intention, force_grip=True)
 
             # Perform the tip forming move and establish park_pos
             initial_encoder_position = self.get_encoder_distance()
             park_pos, remaining, reported = self._do_form_tip()
             measured = self.get_encoder_distance(dwell=None) - initial_encoder_position
-
-            # Update filament model in extruder
-            color = (
-                self.gate_color[self.gate_selected]
-                if self.gate_selected >= 0
-                else UNKNOWN_FILAMENT_COLOR
-            )
-            u.extruder_wrapper.set_filament_remaining(remaining, color)
 
             # Encoder based validation test
             detected = True # Start with assumption that filament was present
@@ -3032,7 +3560,10 @@ class MmuFilamentMovement:
                 if filament_initially_present is True:
                     # With encoder we might be able to check for clog now
                     if not measured > self.encoder().movement_min():
-                        raise MmuError("No encoder movement: Concluding filament is stuck in extruder")
+                        raise MmuError(
+                            "No encoder movement: Concluding filament is stuck in extruder",
+                            hint=f"Check for a clogged nozzle or filament from {self.gate_name()} stuck in the extruder, " + HINT_RELOAD
+                        )
                 else:
                     # Couldn't determine if we initially had filament at start (lack of sensors)
                     if not measured > self.encoder().movement_min():
@@ -3049,15 +3580,121 @@ class MmuFilamentMovement:
             self.drive().set_filament_position(-park_pos)
             self.set_encoder_distance(initial_encoder_position + park_pos)
 
-            if detected or extruder_only:
+            if before_extruder and reported:
+                # The pushback returned the filament end to the blade, before the extruder
+                self._verify_cut_before_extruder(park_pos, extruder_only=extruder_only)
+            elif detected or extruder_only:
                 # Definitely in extruder
                 self.set_filament_pos_state(FILAMENT_POS_IN_EXTRUDER)
             else:
                 # No detection. Best to assume we are somewhere in bowden for defensive unload
                 self.set_filament_pos_state(FILAMENT_POS_IN_BOWDEN)
 
-            self.log_trace_exit(f"form_tip_standalone() => (detected={detected})")
-            return detected
+            # Update filament model in extruder, only once a cut before the extruder is verified
+            color = (
+                self.gate_color[self.gate_selected]
+                if self.gate_selected >= 0
+                else UNKNOWN_FILAMENT_COLOR
+            )
+            u.extruder_wrapper.set_filament_remaining(remaining, color)
+
+            cut_fragment = remaining if reported else 0.
+            self.log_trace_exit(f"form_tip_standalone() => (detected={detected}, cut_fragment={cut_fragment})")
+            return detected, cut_fragment
+
+
+    def _verify_cut_before_extruder(self, park_pos, extruder_only=False):
+        """
+        Check that a cut before the extruder severed the filament. A missed cut leaves it continuous and gripped by
+        the extruder, so the extruder entry sensor stays covered or a gear-only pull can't move it. On success the
+        filament end is left out of the extruder, else MmuError is raised with it still in the extruder
+
+        Args:
+            park_pos: Distance of the upstream filament end from the nozzle reported by the cut.
+            extruder_only: The gear may not move, so only a check that needs no move is possible.
+        """
+        u = self.mmu_unit()
+        tw = u.toolhead_wrapper.p
+        entry_pos = tw.toolhead_extruder_to_nozzle + tw.toolhead_entry_to_extruder
+        sm = self.sensor_manager
+        method = None
+        cut = True
+        homed_entry = False
+
+        def lock_extruder():
+            stepper_enable = self.printer.lookup_object('stepper_enable')
+            extruder_stepper = self.toolhead.get_extruder().extruder_stepper.stepper
+            stepper_enable.lookup_enable(extruder_stepper.get_name()).motor_enable(self.toolhead.get_last_move_time())
+
+        if sm.has_sensor(SENSOR_EXTRUDER_ENTRY) and park_pos >= entry_pos:
+            # Blade before the entry sensor so the sensor must already be clear
+            method = "extruder sensor"
+            cut = not sm.check_sensor(SENSOR_EXTRUDER_ENTRY)
+
+        elif extruder_only:
+            pass # The gear may not move, so no other check is possible
+
+        elif sm.check_sensor(SENSOR_EXTRUDER_ENTRY):
+            # Blade between the entry sensor and the gears so the filament end must pull clear of the sensor
+            method = "extruder sensor"
+            lock_extruder()
+            hlength = entry_pos - park_pos + u.p.toolhead_unload_safety_margin
+            _, homed_entry, _, _ = self.move_filament(
+                "Verifying cut off extruder sensor",
+                -hlength,
+                motor="gear",
+                homing_move=-1,
+                endstop_name=SENSOR_EXTRUDER_ENTRY,
+            )
+            cut = homed_entry
+
+        elif self.can_use_encoder():
+            method = "encoder"
+            lock_extruder()
+            _, _, measured, _ = self.move_filament("Verifying cut with encoder", -u.p.encoder_move_step_size, motor="gear")
+            cut = measured >= self.encoder().movement_min()
+
+        elif sm.has_sensor(SENSOR_TENSION):
+            # The gear can't pull a gripped filament so the buffer goes into tension
+            method = "sync-feedback buffer"
+            if sm.check_sensor(SENSOR_TENSION):
+                cut = False
+            else:
+                lock_extruder()
+                _, tensioned, _, _ = self.move_filament(
+                    "Verifying cut with sync-feedback buffer",
+                    -u.buffer.buffer_maxrange,
+                    motor="gear",
+                    homing_move=1,
+                    endstop_name=SENSOR_TENSION,
+                )
+                cut = not tensioned
+
+        if not cut:
+            self.set_filament_pos_state(FILAMENT_POS_IN_EXTRUDER)
+            raise MmuError(
+                f"Tip may not have been cut. The {method} shows the filament from {self.gate_name()} is still held by the extruder",
+                hint="Check the cutter blade and that 'blade_pos' is correct, " + HINT_RELOAD
+            )
+
+        if homed_entry:
+            self.set_filament_pos_state(FILAMENT_POS_HOMED_ENTRY)
+            self.drive().set_filament_position(-entry_pos)
+        else:
+            self.set_filament_pos_state(FILAMENT_POS_END_BOWDEN)
+
+        if method:
+            self.log_debug(f"Cut before the extruder verified with the {method}")
+        else:
+            self.log_debug("Cut before the extruder can't be verified (no extruder sensor, encoder or sync-feedback buffer)")
+
+        # However the cut was verified, without the gear behind it the pushback can't clear the gears
+        if extruder_only:
+            msg = "The MMU gear couldn't follow the pushback, so the cut fragment may be left in the extruder gears"
+            if self.is_handling_runout:
+                # The replacement filament would otherwise be loaded straight into the fragment
+                raise MmuError(msg, hint="Clear the cut fragment from the extruder gears, " + HINT_RELOAD)
+            self.log_warning(f"Warning: {msg}. Clear it before the next load")
 
 
     def _do_form_tip(self, test=False):
@@ -3065,7 +3702,7 @@ class MmuFilamentMovement:
         Run the configured tip-forming macro and derive park position information from it.
 
         Args:
-            test: Whether the tip-forming macro should run in test or final-eject mode.
+            test: Whether the result is logged to the console for tuning.
 
         Returns:
             tuple[float, float, bool]: Park position, remaining filament estimate,
@@ -3081,6 +3718,7 @@ class MmuFilamentMovement:
             extruder_stepper = self.toolhead.get_extruder().extruder_stepper.stepper
             initial_mcu_pos = extruder_stepper.get_mcu_position()
             initial_encoder_position = self.get_encoder_distance()
+            retracted = self.park_retracted_length() # How far back from a full nozzle the macro starts
 
             with self._wrap_pressure_advance(0.0, "for tip forming"):
                 macro_name = self._macro_name(self.p.form_tip_macro)
@@ -3088,14 +3726,32 @@ class MmuFilamentMovement:
                 if gcode_macro is None:
                     raise MmuError("Filament tip forming macro '%s' not found" % self.p.form_tip_macro)
 
-                self.log_info("Forming tip...")
+                before_extruder = self.cutter_before_extruder()
+                cut_vars = self.cut_tip_vars()
+                tetn = u.toolhead_wrapper.p.toolhead_extruder_to_nozzle
+                if cut_vars is None:
+                    self.log_info("Forming tip...")
+                elif before_extruder:
+                    blade_pos = float(cut_vars['blade_pos'])
+                    self.log_info(
+                        f"Cutting tip: blade before extruder at {blade_pos:.1f}mm from nozzle "
+                        f"({blade_pos - tetn:.1f}mm before extruder gears)..."
+                    )
+                    # Refuse before any blade motion, else the fragment stub would block homing of the next filament
+                    error = self.cut_pushback_error(live=True)
+                    if error:
+                        raise MmuError(error)
+                else:
+                    self.log_info(f"Cutting tip: blade after extruder gears at {float(cut_vars['blade_pos']):.1f}mm from nozzle...")
 
-                self.wrap_gcode_command(
-                    f"{self.p.form_tip_macro} "
-                    f"{'FINAL_EJECT=1' if test else ''}",
-                    exception=True,
-                    wait=True,
-                )
+                gcode_vars = self.printer.lookup_object(f"gcode_macro {macro_name}_VARS", gcode_macro).variables
+                cut_steppers = [s.strip() for s in str(gcode_vars.get('cut_axis_steppers', '')).split(',') if s.strip()]
+                with self.wrap_cut_axis_current(cut_steppers, gcode_vars.get('cut_stepper_current', 100)):
+                    self.wrap_gcode_command(
+                        self.p.form_tip_macro,
+                        exception=True,
+                        wait=True,
+                    )
 
             final_mcu_pos = extruder_stepper.get_mcu_position()
 
@@ -3129,7 +3785,7 @@ class MmuFilamentMovement:
                 park_pos = (
                     stepper_movement
                     + u.toolhead_wrapper.p.toolhead_residual_filament
-                    + self.toolchange_retract
+                    + retracted
                 )
 
                 msg = (
@@ -3159,11 +3815,15 @@ class MmuFilamentMovement:
                     park_pos
                     - stepper_movement
                     - u.toolhead_wrapper.p.toolhead_residual_filament
-                    - self.toolchange_retract
+                    - retracted
                 )
 
+                # Before the extruder the rip extrudes the fragment, not the filament park_pos describes
+                if before_extruder:
+                    filament_remaining -= float(cut_vars.get('rip_length', 0))
+
                 msg = (
-                    f"After tip cutting, park_pos reported as "
+                    f"After tip cutting {'before' if before_extruder else 'after'} the extruder gears, park_pos reported as "
                     f"{park_pos:.1f}mm with calculated "
                     f"{filament_remaining:.1f}mm filament remaining in "
                     f"extruder (extruder moved: {stepper_movement:.1f}mm, "
@@ -3175,7 +3835,17 @@ class MmuFilamentMovement:
                 else:
                     self.log_trace(msg)
 
-            if not test:
+            if before_extruder and reported:
+                # The upstream end is meant to be left before the extruder
+                if park_pos <= tetn:
+                    self.log_warning(
+                        f"Warning: park_pos ({park_pos:.1f}mm) after cutting before the extruder should be "
+                        f"greater than 'toolhead_extruder_to_nozzle' distance of {tetn:.1f}mm! "
+                        f"Check 'blade_pos'"
+                    )
+                self.log_info(f"Cut fragment of {filament_remaining:.1f}mm left in toolhead (purged on next load)")
+
+            else:
                 # Important sanity checks to spot misconfiguration
                 if park_pos > u.toolhead_wrapper.p.toolhead_extruder_to_nozzle:
                     self.log_warning(
@@ -3244,6 +3914,10 @@ class MmuFilamentMovement:
                     f"{self.selected_tool_string(self._next_tool)}: "
                     f"{toolchange_volume_str}"
                 )
+                if self._material_purge_volume:
+                    msg += f"\n- material change: {self._material_purge_volume:.1f}mm{UI_CUBE}"
+                if self.p.purge_change_min_volume and self.toolchange_purge_volume <= self.p.purge_change_min_volume:
+                    msg += f"\n- raised to minimum purge: {self.p.purge_change_min_volume:.1f}mm{UI_CUBE}"
                 self.log_debug(msg)
                 macro = self.p.purge_macro
                 if extruder_only:
@@ -3321,7 +3995,7 @@ class MmuFilamentMovement:
 
     # Used to wrap certain unload moves and activate eSpooler. Ensures eSpooler is always stopped
     @contextlib.contextmanager
-    def _wrap_espooler(self, motor, dist, speed, accel, homing_move):
+    def _wrap_espooler(self, motor, dist, speed, accel, homing_move, enabled=True):
         """
         Activate eSpooler assist or rewind around eligible moves and always stop it afterward.
 
@@ -3331,6 +4005,7 @@ class MmuFilamentMovement:
             speed: Requested move speed. When omitted, a context-appropriate default is chosen.
             accel: Requested acceleration. When omitted, a context-appropriate default is chosen.
             homing_move: Non-zero to perform a homing move; the sign indicates the expected trigger direction.
+            enabled: False to keep the eSpooler off for this move, stopping any operation in progress.
 
         Yields:
             self while eSpooler assist or rewind is active for the wrapped move.
@@ -3340,7 +4015,12 @@ class MmuFilamentMovement:
         self._wait_for_espooler = False
         espooler_operation = ESPOOLER_OFF
 
-        if self.has_espooler():
+        if not enabled:
+            # Don't leave a manually started operation running through the move
+            if self.has_espooler():
+                self.espooler().set_operation(self.gate_selected, 0, ESPOOLER_OFF)
+
+        elif self.has_espooler():
             pwm_value = 0
             if abs(dist) >= u.p.espooler_min_distance and speed > u.p.espooler_min_stepper_speed:
                 if dist > 0 and ESPOOLER_ASSIST in u.p.espooler_operations:
@@ -3354,6 +4034,15 @@ class MmuFilamentMovement:
                     pwm_value = 1
                 else:
                     pwm_value = (speed / u.p.espooler_max_stepper_speed) ** u.p.espooler_speed_exponent
+
+            # A fuller spool has a larger winding radius so needs less power for the same filament speed
+            if espooler_operation != ESPOOLER_OFF and u.p.espooler_full_spool_power < 100:
+                fraction = self.gate_maps.spool_fill_fraction(self.gate_selected)
+                if fraction is not None:
+                    full_power = u.p.espooler_full_spool_power / 100.
+                    scale = full_power + (1. - full_power) * (1. - fraction)
+                    pwm_value *= scale
+                    self.log_trace("ESPOOLER: Spool %.0f%% full, scaling power by %.2f" % (fraction * 100, scale))
 
             # Reduce assist speed compared to rewind but also apply the "print" minimum
             # We want rewind to be faster than assist but never non-functional
@@ -3375,7 +4064,7 @@ class MmuFilamentMovement:
 
     def move_filament(self, trace_str, dist, speed=None, accel=None, motor="gear", homing_move=0,
                       endstop_name="default", track=False, wait=False, encoder_dwell=False,
-                      speed_override=True, suppress_grip_change=False):
+                      speed_override=True, suppress_grip_change=False, espooler=True):
         """
         Execute a traced filament move and report actual motion, homing result, and encoder data.
 
@@ -3408,6 +4097,7 @@ class MmuFilamentMovement:
             encoder_dwell: Whether to add dwell time when sampling encoder position.
             speed_override: Whether per-gate speed overrides should be applied.
             suppress_grip_change: Prevents explicit calling to correct grip (buzz gear on down case)
+            espooler: False to leave the eSpooler off even if the move would otherwise activate it
 
         Returns:
             tuple[float, bool, float, float]: Actual movement, homing success flag, encoder-measured movement, and the difference between commanded and measured travel.
@@ -3478,7 +4168,7 @@ class MmuFilamentMovement:
             speed, accel = self._resolve_filament_move_speed(dist, motor, homing_move, speed, accel, virtual_endstop=is_v_endstop, speed_override=speed_override)
 
             # Espooler only needs to be live for the actual filament move ---
-            with self._wrap_espooler(motor, dist, speed, accel, homing_move):
+            with self._wrap_espooler(motor, dist, speed, accel, homing_move, enabled=espooler):
                 wait = wait or self._wait_for_espooler
 
                 start_pos = drive.get_filament_position()
@@ -3577,14 +4267,17 @@ class MmuFilamentMovement:
 # GENERAL FILAMENT RECOVERY AND MOVE HELPERS
 # -----------------------------------------------------------------------------------------------------------
 
-    def get_encoder_dead_space(self):
+    def get_encoder_dead_space(self, park=None):
         """
-        If loading filament from the gate, return the "unseen" portion of the move
+        If loading filament from the gate, return the "unseen" portion of the move. That is
+        from the gate endstop, or from the parked position if 'park' (<=0) is given. A negative
+        gate_endstop_to_encoder means the encoder is before the endstop
         """
         if self.has_encoder() and self.mmu_unit().p.gate_homing_endstop in [SENSOR_SHARED_EXIT, SENSOR_EXIT_PREFIX]:
-            return self.mmu_unit().p.gate_endstop_to_encoder
+            offset = self.mmu_unit().p.gate_endstop_to_encoder
         else:
-            return 0.
+            offset = 0.
+        return max(0., offset - (park or 0.))
 
 
     def report_necessary_recovery(self, use_autotune=True):
@@ -4037,6 +4730,13 @@ class MmuFilamentMovement:
                 self.selector().filament_drive()
             else:
                 self.selector().filament_release()
+        elif (sync and self.gate_selected >= 0 and self.selector().is_homed
+              and self.selector().get_filament_grip_state() != FILAMENT_DRIVE_STATE):
+            self.selector().filament_drive() # Never sync without gripping the selected gate
+
+        # A failed grip (e.g. uncalibrated gate) can leave the selector on another gate's grip position
+        if sync and self.selector().get_filament_grip_state() != FILAMENT_DRIVE_STATE:
+            sync = False
 
         # Adjust current drive sync state and stepper current
         self._sync_gear_to_extruder(sync)
@@ -4044,17 +4744,20 @@ class MmuFilamentMovement:
 
 
     @contextlib.contextmanager
-    def wrap_sync_gear_to_extruder(self):
+    def wrap_sync_gear_to_extruder(self, retain_grip=False, restore_sync=False):
         """
         Preserve sync state across a block. Grip restoration is only performed by
         the outermost wrapper, because it is often noisy / expensive on type-A MMUs.
 
+        Args:
+            retain_grip:  Grip the filament on exit regardless of the restored sync state.
+            restore_sync: Re-sync on exit if synced on entry, rather than deciding from context.
+                          Only for blocks that leave the filament where it was.
+
         Yields:
             self while nested operations may temporarily alter sync and grip state.
         """
-        # Capture current sync state
-        #previous_sync = self.drive().is_synced_to_extruder()
-        #previous_grip = self.selector().get_filament_grip_state()
+        sync_intention = True if restore_sync and self.drive().is_synced_to_extruder() else None
 
         if not hasattr(self, "_sync_gear_wrap_depth"):
             self._sync_gear_wrap_depth = 0
@@ -4066,7 +4769,10 @@ class MmuFilamentMovement:
         finally:
             self._sync_gear_wrap_depth -= 1
             outermost = self._sync_gear_wrap_depth == 0
-            self.reset_sync_gear_to_extruder(force_grip=outermost)
+            if outermost and retain_grip:
+                # Grip before restoring sync because servo down can undo it (buzz movement)
+                self.selector().filament_drive()
+            self.reset_sync_gear_to_extruder(sync_intention, force_grip=outermost and not retain_grip)
 
 
 # -----------------------------------------------------------------------------------------------------------
@@ -4232,6 +4938,39 @@ class MmuFilamentMovement:
             None. Delegates to _adjust_extruder_current in restore mode.
         """
         self._adjust_extruder_current(percent=percent, restore=True)
+
+
+    @contextlib.contextmanager
+    def wrap_cut_axis_current(self, steppers, percent=100):
+        """
+        Temporarily scale the run current of toolhead axis steppers for a cutting block,
+        restoring the original currents even if the block raises.
+
+        Args:
+            steppers: Stepper names (e.g. "stepper_x"). Ones without a TMC section are skipped.
+            percent:  Percentage of each stepper's current run current to apply (100 to disable).
+
+        Yields:
+            self while the temporary current override is active.
+        """
+        saved = {}
+        try:
+            percent = float(percent)
+            if percent > 0 and percent != 100:
+                eventtime = self.reactor.monotonic()
+                for stepper in dict.fromkeys(steppers): # A repeated name must not compound the boost
+                    for chip in TMC_CHIPS:
+                        tmc = self.printer.lookup_object("%s %s" % (chip, stepper), None)
+                        if tmc is not None:
+                            run_current = tmc.get_status(eventtime)['run_current']
+                            saved[stepper] = run_current
+                            self._set_tmc_current(stepper, run_current * percent / 100.,
+                                                  "Modifying %s run current to %d%% ({}A) for cutting" % (stepper, percent))
+                            break
+            yield self
+        finally:
+            for stepper, run_current in saved.items():
+                self._set_tmc_current(stepper, run_current, "Restoring %s run current to {}A" % stepper)
 
 
     def _set_tmc_current(self, stepper, run_current, msg):

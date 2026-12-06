@@ -42,6 +42,7 @@ class MmuCalibrator:
         self.printer = config.get_printer()
 
         self.calibration_status = 0b0
+        self._autotune_changes = {} # (setting, gate) -> original value for print-end summary
 
         # Klipper event handlers
         self.printer.register_event_handler('klippy:connect', self._handle_connect)
@@ -434,8 +435,18 @@ class MmuCalibrator:
             mmu.log_debug(msg)
 
         if rd != UNCALIBRATED:
-            # Now adjust effected calibrated bowden lengths
-            update_bowdens = updated_gates if mmu_unit.variable_bowden_lengths else [gate]
+            # Now adjust effected calibrated bowden lengths. A bowden length shared by all gates only follows
+            # a rotation_distance shared by all gates: one gate's own change says nothing about the others,
+            # and rescaling the shared length by each gate's change in turn compounds (four gates calibrated
+            # one after another took a 580mm bowden to 458mm)
+            if mmu_unit.variable_bowden_lengths:
+                update_bowdens = updated_gates
+            elif all_gates:
+                update_bowdens = [gate]
+            else:
+                update_bowdens = []
+                if self.get_bowden_length(gate) != UNCALIBRATED:
+                    mmu.log_debug("Shared bowden length kept for %s's own rotation_distance" % target)
             for g in update_bowdens:
                 prev_bowden = self.get_bowden_length(g)
                 if prev_bowden != UNCALIBRATED:
@@ -478,8 +489,9 @@ class MmuCalibrator:
         moving average (EMA) filter to smooth adjustment of encoder resolution
         """
         if not self.mmu_unit.has_encoder(): return
+        encoder = self.mmu_unit.encoder_for(gate)
 
-        current_resolution = self.mmu_unit.encoder.get_resolution()
+        current_resolution = encoder.get_resolution()
         sampled_resolution = current_resolution * ratio
 
         msg = (
@@ -489,7 +501,7 @@ class MmuCalibrator:
         )
 
         if self.mmu_unit.p.autotune_encoder:
-            initial_resolution = self.mmu_unit.encoder.encoder_resolution
+            initial_resolution = encoder.encoder_resolution
 
             if not self.is_gear_rd_calibrated(gate):
                 self.mmu.log_info(f"Autotune: {msg}.\nIgnored because rotation distance not yet calibrated for gate")
@@ -501,7 +513,8 @@ class MmuCalibrator:
 
             new_resolution = self._ema_update(current_resolution, sampled_resolution, AUTOTUNE_ENCODER_WINDOW_LENGTH)
             self.mmu.log_info(f"Autotune: {msg} -> Updated: {new_resolution:.4f}")
-            self.mmu_unit.encoder.set_resolution(new_resolution)
+            self._note_autotune_change('encoder', None, current_resolution)
+            encoder.set_resolution(new_resolution)
 
         else:
             pass # Currently this option is hidden from user so we hide evidence of it
@@ -517,11 +530,18 @@ class MmuCalibrator:
 
         msg = (
             f"Current rotation_distance for gate {gate}: "
-            f"{current_rd:.1f}mm, Revised: {new_rd:.1f}mm"
+            f"{current_rd:.4f}mm, Revised: {new_rd:.4f}mm "
+            f"({(new_rd - current_rd) / current_rd * 100.:+.2f}%)"
         )
 
         if self.mmu_unit.p.autotune_rotation_distance:
             self.mmu.log_info(f"Autotune: {msg} -> Updated")
+            self._note_autotune_change('rd', gate, current_rd)
+            gates = [gate] if self.mmu_unit.variable_rotation_distances else self.mmu_unit.gate_range()
+            for g in gates:
+                bowden = self.get_bowden_length(g)
+                if bowden != UNCALIBRATED:
+                    self._note_autotune_change('bowden', g, bowden)
             self.update_gear_rd(new_rd, gate=gate)
 
         else:
@@ -588,10 +608,67 @@ class MmuCalibrator:
 
             new_bowden_length = self._ema_update(bowden_length, bowden_travel, AUTOTUNE_BOWDEN_WINDOW_LENGTH)
             self.mmu.log_info(f"Autotune: {msg} -> Updated: {new_bowden_length:.1f}mm")
+            self._note_autotune_change('bowden', gate, self.get_bowden_length(gate))
             self.update_bowden_length(new_bowden_length, gate=gate, console_msg=False, reason="saved")
 
         else:
             self.mmu.log_info(f"Autotune (disabled): {msg}. Ignored")
+
+
+    def _note_autotune_change(self, setting, gate, before):
+        """Remember the original value for every gate sharing this setting."""
+        shared = (setting == 'rd' and not self.mmu_unit.variable_rotation_distances
+                  or setting == 'bowden' and not self.mmu_unit.variable_bowden_lengths)
+        gates = self.mmu_unit.gate_range() if shared else [gate]
+        for g in gates:
+            self._autotune_changes.setdefault((setting, g), before)
+
+    def reset_autotune_changes(self):
+        self._autotune_changes = {}
+
+    def get_autotune_summary(self):
+        """
+        Returns list of compact "before -> after" lines, one per gate (plus encoder), for
+        autotuned settings that actually changed. Consecutive gates with identical changes
+        (e.g. shared rotation_distance) are collapsed into a single "Gates a-b" line
+        """
+        fmt = {
+            'rd':      lambda b, a: "rotation_distance %.4f -> %.4f (%+.2f%%)" % (b, a, (a - b) / b * 100.),
+            'bowden':  lambda b, a: "bowden_length %.1f -> %.1fmm" % (b, a),
+            'encoder': lambda b, a: "resolution %.4f -> %.4f" % (b, a),
+        }
+        precision = {'rd': 4, 'bowden': 1, 'encoder': 4}
+        current = {
+            'rd': self.get_gear_rd,
+            'bowden': self.get_bowden_length,
+            'encoder': lambda gate: self.mmu_unit.encoder_for(gate).get_resolution(),
+        }
+
+        by_gate = {}
+        for (setting, gate), before in sorted(self._autotune_changes.items(), key=lambda kv: list(fmt).index(kv[0][0])):
+            after = current[setting](gate)
+            if round(before, precision[setting]) == round(after, precision[setting]):
+                continue
+            by_gate.setdefault(gate, []).append(fmt[setting](before, after))
+
+        # Runs of consecutive gates sharing the same text: [first, last, text]
+        runs = []
+        for gate in sorted(g for g in by_gate if g is not None):
+            text = ", ".join(by_gate[gate])
+            if runs and runs[-1][1] == gate - 1 and runs[-1][2] == text:
+                runs[-1][1] = gate
+            else:
+                runs.append([gate, gate, text])
+
+        lines = []
+        for first, last, text in runs:
+            if first == last:
+                lines.append("Gate %d: %s" % (first, text))
+            else:
+                lines.append("Gates %d-%d: %s" % (first, last, text))
+        if None in by_gate:
+            lines.append("%s encoder: %s" % (self.mmu_unit.name, ", ".join(by_gate[None])))
+        return lines
 
 
     def _ema_update(self, old_avg, new_val, window_length):
@@ -706,7 +783,12 @@ class MmuCalibrator:
         # Encoder ----------------------------------------------------
 
         if u.has_encoder() and should_check(CALIBRATED_ENCODER, u.p.skip_cal_encoder, u.p.autotune_encoder):
-            info = "\n- Use MMU_CALIBRATE_ENCODER (with first gate of unit selected)"
+            if len(u.encoders) > 1:
+                missing = [g for g in u.gate_range() if not u.encoder_for(g).calibrated]
+                info = ("\n- Use MMU_CALIBRATE_ENCODER with each of these gates selected "
+                        "(one encoder per gate): %s" % ",".join(map(str, missing)))
+            else:
+                info = "\n- Use MMU_CALIBRATE_ENCODER (with first gate of unit selected)"
             add_msg(info, u.p.skip_cal_encoder)
 
         # Rotation distances of gates other than first gate ----------
@@ -762,6 +844,8 @@ class MmuCalibrator:
                 sufficiently_calibrated = False
             if omsg:
                 msg += "\nOptional (handled by autocal/autotune):%s" % omsg
+            if u.p.calibration_hint:
+                msg += "\n%s" % u.p.calibration_hint
             if not silent:
                 if silent is None: # Bootup/status use case to avoid looking like error
                     mmu.log_warning(msg)

@@ -45,7 +45,8 @@ class MmuSensorManager:
 
             sf_buffer = mmu_unit.buffer
             sf_buffer_name = sf_buffer.name if sf_buffer is not None else None
-            encoder = mmu_unit.encoder
+            # The unit's first encoder (not unit.encoder, which follows the selected gate)
+            encoder = mmu_unit.encoders[0] if mmu_unit.encoders else None
             encoder_name = encoder.name if encoder is not None else None
             sensor_defs = [
                 (mmu_unit.sensors.shared_exit_sensor, SENSOR_SHARED_EXIT, mmu_unit.name),
@@ -54,6 +55,10 @@ class MmuSensorManager:
                 (sf_buffer.proportional_sensor if sf_buffer else None, SENSOR_PROPORTIONAL, sf_buffer_name),
                 (encoder.endstop_sensor if encoder else None, SENSOR_ENCODER, encoder_name),
             ]
+            # The other encoders of a unit with one per gate: only under their own names, so
+            # they don't replace the unit's 'encoder'
+            other_encoders = [(e.endstop_sensor, SENSOR_ENCODER, e.name)
+                              for e in mmu_unit.encoders if e is not encoder]
 
             unit_sensors = collect_sensors([
                 (sensor, sensor_type)
@@ -62,7 +67,7 @@ class MmuSensorManager:
 
             prefixed_unit_sensors = collect_sensors([
                 (sensor, self.get_prefixed_sensor_name(sensor_type, name)) if sensor and name else (sensor, None)
-                for sensor, sensor_type, name in sensor_defs
+                for sensor, sensor_type, name in sensor_defs + other_encoders
             ])
 
             unit_toolhead_sensors = collect_sensors([
@@ -86,7 +91,7 @@ class MmuSensorManager:
                     (sf_buffer and mmu_unit.buffer.compression_sensor, SENSOR_COMPRESSION),
                     (sf_buffer and mmu_unit.buffer.tension_sensor, SENSOR_TENSION),
                     (sf_buffer and mmu_unit.buffer.proportional_sensor, SENSOR_PROPORTIONAL),
-                    (encoder and mmu_unit.encoder.endstop_sensor, SENSOR_ENCODER),
+                    (encoder and mmu_unit.encoder_for(gate).endstop_sensor, SENSOR_ENCODER),
                     (mmu_unit.sensors.shared_exit_sensor, SENSOR_SHARED_EXIT),
                 ])
                 gate_sensors.update(unit_toolhead_sensors)
@@ -380,7 +385,7 @@ class MmuSensorManager:
 
             # Encoder-based sensors (encoder is optional, may not be fitted)
             if generic in [SENSOR_ENCODER]:
-                if mmu_unit.encoder and prefix == mmu_unit.encoder.name:
+                if any(prefix == e.name for e in mmu_unit.encoders):
                     return generic
 
             # Toolhead-based sensors
@@ -515,14 +520,22 @@ class MmuSensorManager:
         return None
 
 
-    def check_event_sensor(self, name, gate=None):
+    def check_event_sensor(self, name, gate=None, eventtime=None):
         """
         Return the current state of the exact sensor named by a queued event.
 
         Unlike check_sensor(), this resolves against the stable global registry rather
         than active_sensors_map. Event delivery may lag behind a gate or unit selection,
         so checking the active generic sensor can inspect a different physical switch.
+
+        With eventtime, a read sooner than sensor_min_debounce_delay after the event
+        first waits out the remainder so a bouncing switch has settled.
         """
+        delay = self.mmu.p.sensor_min_debounce_delay
+        if delay > 0 and eventtime is not None:
+            settled = eventtime + delay
+            if settled > self.mmu.reactor.monotonic():
+                self.mmu.reactor.pause(settled)
         mmu_unit = self.mmu.mmu_unit(gate) if gate is not None and gate >= 0 else None
         _qualified, sensor, _error = self.resolve_sensor(name, mmu_unit=mmu_unit)
         if sensor is not None and sensor.runout_helper.sensor_enabled:
@@ -617,8 +630,8 @@ class MmuSensorManager:
         """
         sensors = self.get_sensors_before(FILAMENT_POS_LOADED, self.mmu.gate_selected)
         if any(state is False for state in sensors.values()):
-            MmuError("Loaded check failed:\nFilament not detected by sensors: %s" %
-                     ', '.join([n for n, s in sensors.items() if s is False]))
+            raise MmuError("Loaded check failed:\nFilament not detected by sensors: %s" %
+                           ', '.join([n for n, s in sensors.items() if s is False]))
 
 
     def enable_runout(self, gate):

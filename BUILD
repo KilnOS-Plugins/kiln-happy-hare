@@ -1,2 +1,2 @@
-plugin v4.1.0.5 (42aec0c)
-happy-hare v4.1.0-kiln.3 (0d67373) from https://github.com/KilnOS-Plugins/Happy-Hare.git
+plugin v4.2.0.1 (00711f9)
+happy-hare v4.2.0-kiln.5 (867ebdb) from https://github.com/KilnOS-Plugins/Happy-Hare.git

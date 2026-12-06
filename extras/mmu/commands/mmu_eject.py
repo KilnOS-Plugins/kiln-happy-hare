@@ -131,10 +131,14 @@ class MmuEjectCommand(UnloadEjectMixin, BaseCommand):
                                 # If necessary or easy restore previous gate
                                 if mmu.is_in_print() or mmu.mmu_unit().multigear or filament_pos != FILAMENT_POS_UNLOADED:
                                     mmu.select_gate(current_gate)
+                                    # filament_pos is machine-wide: ejecting ANOTHER gate left it
+                                    # unloaded while this gate's filament is still in the extruder
+                                    # (as MMU_PRELOAD restores it)
+                                    mmu.set_filament_pos_state(filament_pos, silent=True)
                                 else:
                                     # Lazy movement means we have side effect of changed tool/gate
                                     mmu.gate_maps.ensure_ttg_match()
                                     mmu.initialize_encoder() # Encoder 0000
 
         except MmuError as ee:
-            mmu.handle_mmu_error("Filament eject for gate %d failed: %s" % (gate, str(ee)))
+            mmu.handle_mmu_error(ee.with_message("Filament eject for gate %d failed: %s" % (gate, str(ee))))

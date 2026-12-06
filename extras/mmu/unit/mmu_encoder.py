@@ -24,6 +24,113 @@ from .mmu_analog_counter import MmuAnalogCounter
 CHECK_MOVEMENT_TIMEOUT = 0.250
 
 
+class MmuEncoderStallEndstop:
+    """
+    A software endstop on an analog encoder: it triggers once the encoder stops following the
+    stepper, the filament held by something in its path. For feeding a strand until it stops
+    against an obstruction in one move, rather than in short moves each checked after it ends.
+
+    The encoder's counts reach the host up to report_latency() after the movement, so the
+    stepper runs on a little past the stop: on top of the detection window, latency x speed.
+    Not for homing to a position.
+
+    Over the last 'window' mm of stepper travel the encoder must have moved at least 'ratio' of
+    it, once it has been seen moving at all ('start' mm): a tip that hasn't reached the encoder
+    yet reads as still. Triggers with reason:
+      'stall' - it moved, then stopped following
+      'still' - no movement after 'still_limit' mm of stepper travel (when set)
+    """
+
+    WINDOW = 4.0        # mm of stepper travel judged at a time
+    RATIO = 0.3         # of the window the encoder must follow
+    START = 2.5         # mm on the encoder before a stall counts
+
+    def __init__(self, encoder):
+        self.encoder = encoder
+        self.printer = encoder.printer
+        self.name = "%s:%s" % (encoder.name, SENSOR_ENCODER_STALL)
+        self.still_limit = None     # Set by the caller before each move: mm, or None
+        self.reason = None          # Of the last trigger
+        self._steppers = []
+        self._completion = None
+        self._trigger_time = None
+        self._history = []          # (print_time, stepper mm, encoder mm) since home_start
+        self._seen_moving = False
+        self._start = None
+
+    # Endstop interface (as MmuVirtualEndstopSensor)
+    def setup_pin(self, pin_type, pin_name):
+        return self
+
+    def add_stepper(self, stepper):
+        if stepper not in self._steppers:
+            self._steppers.append(stepper)
+
+    def get_steppers(self):
+        return list(self._steppers)
+
+    def query_endstop(self, print_time):
+        return False
+
+    def home_start(self, print_time, sample_time, sample_count, rest_time, triggered=True):
+        self._completion = self.printer.get_reactor().completion()
+        self._trigger_time = None
+        self.reason = None
+        self._history = []
+        self._seen_moving = False
+        self._start = (self._stepper_mm(print_time), self._encoder_mm())
+        self.encoder.counter.add_sample_listener(self._samples)
+        return self._completion
+
+    def home_wait(self, home_end_time):
+        self.encoder.counter.remove_sample_listener(self._samples)
+        self._completion = None
+        if self._trigger_time is None:
+            raise self.printer.command_error("No trigger on %s after full movement" % self.name)
+        return self._trigger_time
+
+    # Detection
+    def _stepper_mm(self, print_time):
+        s = self._steppers[0]
+        return s.mcu_to_commanded_position(s.get_past_mcu_position(print_time))
+
+    def _encoder_mm(self):
+        c = self.encoder.counter
+        return (c.position if c.interpolate else c.count) * self.encoder.get_resolution()
+
+    def _samples(self, samples):
+        if self._completion is None or not self._steppers:
+            return
+        t = samples[-1][0]
+        moved = abs(self._stepper_mm(t) - self._start[0])
+        seen = abs(self._encoder_mm() - self._start[1])
+        self._history.append((t, moved, seen))
+        self._judge()
+
+    def _judge(self):
+        t, moved, seen = self._history[-1]
+        if not self._seen_moving:
+            if seen >= self.START:
+                self._seen_moving = True
+            elif self.still_limit is not None and moved >= self.still_limit:
+                self._trigger(t, 'still')
+            return
+        if moved < self.WINDOW:
+            return
+        # The latest point at least a window of stepper travel back
+        for pt, pmoved, pseen in reversed(self._history):
+            if moved - pmoved >= self.WINDOW:
+                if seen - pseen < self.RATIO * (moved - pmoved):
+                    self._trigger(pt, 'stall')
+                return
+
+    def _trigger(self, print_time, reason):
+        self.reason = reason
+        self._trigger_time = print_time
+        self._completion.complete(True)
+        self._completion = None
+
+
 class MmuEncoder:
 
     def __init__(self, config, mmu_unit, params):
@@ -36,12 +143,14 @@ class MmuEncoder:
 
         self.active_mmu_unit = None
         self.extruder = None
+        self.calibrated = False                 # A saved (calibrated) resolution is in use
         self.connected_units = [mmu_unit]       # mmu_unit is just the first to load, not necessarily all
-        # An encoder pin, or one analog sensor per gate (analog_pin_<n>)
-        analog = MmuAnalogCounter.configured(config, mmu_unit.num_gates)
-        if analog and config.get('encoder_pin', None):
-            raise config.error("[%s] sets both encoder_pin and analog_pin_<n>: use one" % config.get_name())
-        encoder_pin = None if analog else config.get('encoder_pin')
+        # A digital encoder_pin counted on the MCU, or an analog_pin sampled on the host
+        analog_pin = config.get('analog_pin', None)
+        if analog_pin and config.get('encoder_pin', None):
+            raise config.error("[%s] sets both encoder_pin and analog_pin: use one" % config.get_name())
+        encoder_pin = None if analog_pin else config.get('encoder_pin')
+        self.encoder_pin = encoder_pin
 
         # For measurement/counter functionality...
         sample_time = config.getfloat('sample_time', 0.1, above=0.)  # How often Klippy receives accumulated counts
@@ -55,12 +164,12 @@ class MmuEncoder:
         self._last_count_time = None          # Last time counts were received from MCU
         self._counts = self._last_count = 0
         self._movement = False
-        if analog:
-            counter = MmuAnalogCounter(config, mmu_unit)
+        if analog_pin:
+            self.counter = MmuAnalogCounter(config, analog_pin)
         else:
-            counter = pulse_counter.MCU_counter(self.printer, encoder_pin, sample_time, poll_time)
-        counter.setup_callback(self._counter_callback)
-        self.counter = counter
+            self.counter = pulse_counter.MCU_counter(self.printer, encoder_pin, sample_time, poll_time)
+        self.counter.setup_callback(self._counter_callback)
+        self._last_report_time = 0.           # Print time of the latest counter report
 
         # For FlowGuard runout/clog/tangle functionality...
         self.active = False                   # Active only while in a print
@@ -95,7 +204,15 @@ class MmuEncoder:
 
         # Create virtual endstop (for giggles and experimental use)
         endstop_sensor_name = f"{self.name}:{SENSOR_ENCODER}"
-        self.endstop_sensor = MmuVirtualEndstopSensor(config, endstop_sensor_name, None, register=register_as_sensor)
+        # With an encoder per gate the unit's encoders can't all go by the short name 'encoder'
+        unit_section = 'mmu_unit %s' % mmu_unit.name
+        per_gate = (config.has_section(unit_section)
+                    and len(config.getsection(unit_section).getlist('encoder', [])) > 1)
+        self.endstop_sensor = MmuVirtualEndstopSensor(config, endstop_sensor_name, None, register=register_as_sensor,
+                                                      short_name=not per_gate)
+
+        # Stops a feed where the filament stops (an analog encoder only: see the class)
+        self.stall_endstop = MmuEncoderStallEndstop(self) if analog_pin else None
 
         # Register event handlers
         self.printer.register_event_handler('klippy:connect', self.handle_connect)
@@ -106,11 +223,75 @@ class MmuEncoder:
 
 
     def add_unit(self, mmu_unit):
-        if isinstance(self.counter, MmuAnalogCounter):
-            # Its analog pins are the first unit's gates
-            raise self.config.error("[%s] has analog pins and can't be shared with unit %s" % (
-                self.config.get_name(), mmu_unit.name))
         self.connected_units.append(mmu_unit)
+
+
+# -----------------------------------------------------------------------------
+# Capabilities of the counter backend
+# -----------------------------------------------------------------------------
+
+    def is_analog(self):
+        return isinstance(self.counter, MmuAnalogCounter)
+
+
+    def supports_homing(self):
+        """
+        Can a move stop on (or be judged by) this encoder while it is still running? Not an
+        analog one: its counts reach the host up to report_latency() after the movement.
+        """
+        return not self.is_analog()
+
+
+    def supports_move_validation(self):
+        """
+        Can a move be checked against this encoder straight after it completes? An analog
+        encoder's counts are only complete once wait_for_counts() has run, and the validation
+        paths read the encoder without it.
+        """
+        return not self.is_analog()
+
+
+    def counts_fractions(self):
+        """Counts fractions of a pulse (an interpolating analog input)."""
+        return self.is_analog() and self.counter.interpolate
+
+
+    def min_measurable(self):
+        """Smallest movement (mm) this encoder reliably reports."""
+        if self.counts_fractions() and self.counter.interpolating():
+            return 0.1 * self.resolution
+        return self.resolution
+
+
+    def report_latency(self):
+        """Longest time (s) between a movement and its counts reaching the host."""
+        if self.is_analog():
+            return self.counter.report_latency()
+        return 0.
+
+
+    def max_speed(self):
+        """Fastest filament speed (mm/s) this encoder can follow, or None when not limited."""
+        if self.is_analog():
+            return self.counter.max_speed(self.resolution)
+        return None
+
+
+    def wait_for_counts(self):
+        """
+        Block until the counter has reported samples taken after this call, so every pulse from
+        movement that has already finished is in get_distance(). Movement queued after the call
+        can't be credited to a reading taken before it, and a reset made after it can't be
+        undone by late counts. A no-op for an MCU counter, which reports in time for the dwell.
+        """
+        if not self.is_analog():
+            return
+        mcu = self.printer.lookup_object('mcu')
+        now = self.reactor.monotonic()
+        target = mcu.estimated_print_time(now)
+        deadline = now + self.report_latency() + 0.5
+        while self._last_report_time < target and now < deadline:
+            now = self.reactor.pause(now + self.counter.report_time)
 
 
     def handle_connect(self):
@@ -122,10 +303,13 @@ class MmuEncoder:
         cal_res = self.mmu_machine.var_manager.get(VARS_MMU_ENCODER_RESOLUTION, None, namespace=self.name)
         if cal_res:
             self.set_resolution(cal_res)
+            self.calibrated = True
             self.mmu.log_debug(f"Loaded saved resolution for encoder {self.name}: {cal_res:.4f}")
 
+            # A unit with an encoder per gate is calibrated once every one of them is
             for unit in self.connected_units:
-                unit.calibrator.mark_calibrated(CALIBRATED_ENCODER)
+                if all(encoder.calibrated for encoder in unit.encoders):
+                    unit.calibrator.mark_calibrated(CALIBRATED_ENCODER)
         else:
             self.mmu.log_warning(f"Warning: Encoder resolution for {self.name} was not found in mmu_vars.cfg. Probably not calibrated")
 
@@ -427,7 +611,10 @@ class MmuEncoder:
 
 
     def set_distance(self, new_distance):
-        self._counts = int(round(new_distance / self.resolution))
+        if self.counts_fractions():
+            self._counts = new_distance / self.resolution
+        else:
+            self._counts = int(round(new_distance / self.resolution))
 
 
     def get_distance(self):
@@ -436,6 +623,7 @@ class MmuEncoder:
 
     # Callback for MCU_counter
     def _counter_callback(self, print_time, count, count_time):
+        self._last_report_time = max(self._last_report_time, print_time)
         if self._last_count_time is None:
             self._last_count_time = print_time
             self._last_count = count
@@ -491,6 +679,7 @@ class MmuEncoder:
                 'detection_mode': self.detection_mode,
                 'enabled': self._flowguard_enabled,
                 'flow_rate': int(round(min(self.extrusion_flowrate, 1.) * 100)),
-                **({'analog': self.counter.get_status(eventtime)}
-                   if isinstance(self.counter, MmuAnalogCounter) else {}),
+                **({'analog': dict(self.counter.get_status(eventtime),
+                                   max_speed=round(self.max_speed(), 1))}
+                   if self.is_analog() else {}),
         }

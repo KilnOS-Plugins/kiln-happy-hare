@@ -75,9 +75,6 @@ class MmuUnitParameters(TunableParametersBase):
     def _guard_sync_tunable(self):
         return not self._mmu_unit.filament_always_gripped
 
-    def _guard_encoder_offset(self):
-        return not (self.gate_homing_endstop in [SENSOR_SHARED_EXIT] and self._mmu_unit.has_encoder())
-
     def _guard_has_sensor(sensor):
         return lambda self: self._mmu_unit.mmu.sensor_manager.has_sensor(sensor)
 
@@ -134,6 +131,11 @@ class MmuUnitParameters(TunableParametersBase):
         # Push live FlowGuard tuning (relief) to a running controller
         if new != old:
             self._mmu_unit.sync_feedback.apply_flowguard_tuning()
+
+    def _on_twolevel_tuning_change(self, old, new):
+        # Push live twolevel speed/boost multipliers to a running controller
+        if new != old:
+            self._mmu_unit.sync_feedback.apply_twolevel_tuning()
 
     def _on_sync_feedback_extrude_threshold_change(self, old, new):
         # Apply new extruder sampling threshold immediately if we're active
@@ -322,7 +324,7 @@ class MmuUnitParameters(TunableParametersBase):
         ParamSpec('gate_preload_attempts',            'int',       2, section="GATE HOMING", limits=dict(minval=1, maxval=20)),
         ParamSpec('gate_autoload',                    'int',       1, section="GATE HOMING", limits=dict(minval=0, maxval=1)),
 
-        ParamSpec('gate_endstop_to_encoder',          'float',   0.0, section="GATE HOMING", limits=dict(minval=0.0),           guard=_guard_encoder_offset),
+        ParamSpec('gate_endstop_to_encoder',          'float',   0.0, section="GATE HOMING",                                    guard=_guard_has_encoder),
         ParamSpec('gate_final_eject_distance',        'float',   0.0, section="GATE HOMING"),
 
         # NFC / RFID reading
@@ -360,7 +362,7 @@ class MmuUnitParameters(TunableParametersBase):
         ParamSpec('toolhead_homing_max',              'float',  20.0, section="EXTRUDER MOVE", limits=dict(minval=0.0),         guard=_guard_has_sensor(SENSOR_TOOLHEAD)),
         ParamSpec('toolhead_unload_safety_margin',    'float',  10.0, section="EXTRUDER MOVE", limits=dict(minval=0.0)),
         ParamSpec('park_at_toolhead',                 'int',       0, section="EXTRUDER MOVE", limits=dict(minval=0, maxval=1)),
-        ParamSpec('toolhead_move_error_tolerance',    'int',     100, section="EXTRUDER MOVE", limits=dict(minval=0, maxval=100)),
+        ParamSpec('toolhead_move_error_tolerance',    'int',      80, section="EXTRUDER MOVE", limits=dict(minval=0, maxval=100)),
         ParamSpec('toolhead_entry_tension_test',      'int',       1, section="EXTRUDER MOVE", limits=dict(minval=0, maxval=1)),
         ParamSpec('toolhead_post_load_tighten',       'int',      60, section="EXTRUDER MOVE", limits=dict(minval=0, maxval=100)),
         ParamSpec('toolhead_post_load_tension_adjust','int',       1, section="EXTRUDER MOVE", limits=dict(minval=0, maxval=1)),
@@ -389,7 +391,7 @@ class MmuUnitParameters(TunableParametersBase):
 
         # Encoder
         ParamSpec('encoder_dwell',                    'float',   0.1, section="ENCODER",    limits=dict(minval=0.0, maxval=2.0),  hidden=True),
-        ParamSpec('encoder_move_step_size',           'float',  15.0, section="ENCODER",    limits=dict(minval=5.0, maxval=25.0), hidden=True),
+        ParamSpec('encoder_move_step_size',           'float',  15.0, section="ENCODER",    limits=dict(minval=5.0, maxval=25.0), guard=_guard_has_encoder),
 
         # eSpooler
         ParamSpec('espooler_min_distance',            'float',  50.0, section="ESPOOLER",   limits=dict(above=0.0),              guard=_guard_has_espooler),
@@ -397,6 +399,7 @@ class MmuUnitParameters(TunableParametersBase):
         ParamSpec('espooler_min_stepper_speed',       'float',   0.0, section="ESPOOLER",   limits=dict(minval=0.0, below=lambda self: self.espooler_max_stepper_speed), guard=_guard_has_espooler),
         ParamSpec('espooler_speed_exponent',          'float',   0.5, section="ESPOOLER",   limits=dict(above=0.0),              guard=_guard_has_espooler),
         ParamSpec('espooler_assist_reduced_speed',    'int',      50, section="ESPOOLER",   limits=dict(minval=0, maxval=100),   guard=_guard_has_espooler),
+        ParamSpec('espooler_full_spool_power',        'int',     100, section="ESPOOLER",   limits=dict(minval=10, maxval=100),   guard=_guard_has_espooler),
         ParamSpec('espooler_printing_power',          'int',       0, section="ESPOOLER",   limits=dict(minval=0, maxval=100),   guard=_guard_has_espooler),
         ParamSpec('espooler_assist_extruder_move_length','float',100.0, section="ESPOOLER", limits=dict(above=10.0),             guard=_guard_has_espooler),
         ParamSpec('espooler_assist_burst_power',      'int',      50, section="ESPOOLER",   limits=dict(minval=0, maxval=100),   guard=_guard_has_espooler),
@@ -409,8 +412,8 @@ class MmuUnitParameters(TunableParametersBase):
 
         # Sync-feedback
         ParamSpec('sync_feedback_enabled',            'int',       0, section="SYNC FEEDBACK BUFFER", limits=dict(minval=0, maxval=1),    guard=_guard_has_buffer, fmt="%d"),
-        ParamSpec('sync_feedback_speed_multiplier',   'float',   5.0, section="SYNC FEEDBACK BUFFER", limits=dict(minval=1.0, maxval=50), guard=_guard_has_buffer, fmt="%.1f"),
-        ParamSpec('sync_feedback_boost_multiplier',   'float',   5.0, section="SYNC FEEDBACK BUFFER", limits=dict(minval=1.0, maxval=50), guard=_guard_has_buffer, fmt="%.1f"),
+        ParamSpec('sync_feedback_speed_multiplier',   'float',   5.0, section="SYNC FEEDBACK BUFFER", limits=dict(minval=1.0, maxval=50), guard=_guard_has_buffer, on_change=_on_twolevel_tuning_change, fmt="%.1f"),
+        ParamSpec('sync_feedback_boost_multiplier',   'float',   5.0, section="SYNC FEEDBACK BUFFER", limits=dict(minval=1.0, maxval=50), guard=_guard_has_buffer, on_change=_on_twolevel_tuning_change, fmt="%.1f"),
         ParamSpec('sync_feedback_extrude_threshold',  'float',   5.0, section="SYNC FEEDBACK BUFFER", limits=dict(above=1.0),             guard=_guard_has_buffer, on_change=_on_sync_feedback_extrude_threshold_change, fmt="%.1f"),
         ParamSpec('sync_feedback_debug_log',          'int',       0, section="SYNC FEEDBACK BUFFER", limits=dict(minval=0, maxval=1),    guard=_guard_has_buffer, fmt="%d"),
         ParamSpec('sync_feedback_force_twolevel',     'int',       0, section="SYNC FEEDBACK BUFFER", limits=dict(minval=0, maxval=1),    guard=_guard_has_buffer, hidden=True),
@@ -434,6 +437,8 @@ class MmuUnitParameters(TunableParametersBase):
         ParamSpec('heater_vent_macro',                'str',      '', section="HEATER",                             guard=_guard_has_heater),
         ParamSpec('heater_vent_interval',             'float',   0.0, section="HEATER",    limits=dict(minval=0.0), guard=_guard_has_heater, fmt="%.1f"),
         ParamSpec('heater_rotate_interval',           'float',   5.0, section="HEATER",    limits=dict(minval=1.0), guard=_guard_has_heater, fmt="%.1f"),
+        ParamSpec('heater_rotate_in_print',           'int',       0, section="HEATER",    limits=dict(minval=0, maxval=1), guard=_guard_has_heater),
+        ParamSpec('heater_pause_temp',                'float',  -1.0, section="HEATER",    limits=dict(minval=-1.0), guard=_guard_has_heater, fmt="%.1f"),
         ParamSpec('heater_vent_duration',             'float',  10.0, section="HEATER",    limits=dict(above=0.0),  guard=_guard_has_heater, fmt="%.1f"),
         ParamSpec('heater_vent_run_fan',              'int',       1, section="HEATER",    limits=dict(minval=0, maxval=1), guard=_guard_has_heater),
         ParamSpec('heater_vent_open_angle',           'float',  90.0, section="HEATER",    limits=dict(minval=0.0, maxval=360.0), guard=_guard_has_heater, fmt="%.1f"),
@@ -456,6 +461,9 @@ class MmuUnitParameters(TunableParametersBase):
         ParamSpec('autotune_bowden_length',           'int',       0, section="AUTOTUNE", limits=dict(minval=0, maxval=1)),
         ParamSpec('skip_cal_encoder',                 'int',       0, section="AUTOTUNE", limits=dict(minval=0, maxval=1)),
         ParamSpec('autotune_encoder',                 'int',       0, section="AUTOTUNE", limits=dict(minval=0, maxval=1), hidden=True),
+        # A line added to the "Calibration steps are not complete" warning: how to calibrate
+        # this kind of unit when it has its own way
+        ParamSpec('calibration_hint',                 'str',      '', section="AUTOTUNE", hidden=True),
 
         # Optional
         ParamSpec('startup_home_selector',            'int',       0, section="OPTIONAL", limits=dict(minval=0, maxval=1)),

@@ -1,0 +1,64 @@
+<?xml version="1.0"?>
+<component>
+  <!-- Asked before a calibration for each slot with filament but no material
+       set: the calibration heats the nozzle to the material's temperature, so
+       it never guesses. One button per material Kiln knows the temperature of
+       (MATERIAL_TEMPS in extras/ifs_calibrate.py), Other for any other. -->
+  <view extends="ui_dialog" width="content" height="content" align="center" flex_flow="column" style_pad_gap="0">
+    <modal_header title="Which filament?" title_tag="Which filament?"
+                  icon_name="ifs-calibrate__mat_icon" title_name="ifs-calibrate__mat_title"
+                  close_name="ifs-calibrate__mat_close"/>
+    <lv_obj name="ifs-calibrate__mat_body"
+            width="content" height="content" flex_flow="column" style_pad_all="#space_lg" style_pad_gap="#space_md"
+            style_bg_opa="0" style_border_width="0" scrollable="false">
+      <text_body name="ifs-calibrate__mat_question" bind_text="ifs-calibrate__mat_text"
+                 width="320" long_mode="wrap"/>
+      <lv_obj name="ifs-calibrate__mat_grid"
+              width="320" height="content" flex_flow="row_wrap" style_pad_all="0" style_pad_gap="#space_sm"
+              style_bg_opa="0" style_border_width="0" scrollable="false">
+        <lv_button name="ifs-calibrate__mat_pla" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:PLA"/>
+          <lv_label text="PLA" style_text_font="#font_body" align="center"/>
+        </lv_button>
+        <lv_button name="ifs-calibrate__mat_petg" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:PETG"/>
+          <lv_label text="PETG" style_text_font="#font_body" align="center"/>
+        </lv_button>
+        <lv_button name="ifs-calibrate__mat_abs" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:ABS"/>
+          <lv_label text="ABS" style_text_font="#font_body" align="center"/>
+        </lv_button>
+        <lv_button name="ifs-calibrate__mat_asa" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:ASA"/>
+          <lv_label text="ASA" style_text_font="#font_body" align="center"/>
+        </lv_button>
+        <lv_button name="ifs-calibrate__mat_tpu" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:TPU"/>
+          <lv_label text="TPU" style_text_font="#font_body" align="center"/>
+        </lv_button>
+        <lv_button name="ifs-calibrate__mat_silk" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:SILK"/>
+          <lv_label text="Silk" style_text_font="#font_body" align="center"/>
+        </lv_button>
+        <lv_button name="ifs-calibrate__mat_placf" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:PLA-CF"/>
+          <lv_label text="PLA-CF" style_text_font="#font_small" style_text_color="#text" align="center"/>
+        </lv_button>
+        <lv_button name="ifs-calibrate__mat_petgcf" width="74" height="content" style_pad_all="#space_sm">
+          <event_cb trigger="clicked" callback="plugin_event" user_data="ifs-calibrate__pick:PETG-CF"/>
+          <lv_label text="PETG-CF" style_text_font="#font_small" style_text_color="#text" align="center"/>
+        </lv_button>
+      </lv_obj>
+      <text_small name="ifs-calibrate__mat_temps" bind_text="ifs-calibrate__mat_temps_text"
+                  width="320" long_mode="wrap" style_text_color="#text_muted"/>
+    </lv_obj>
+    <modal_button_row primary_text="Other..." primary_tag="Other..." primary_variant="secondary"
+                      primary_callback="plugin_event" primary_user_data="ifs-calibrate__pick_other"
+                      secondary_text="Cancel" secondary_tag="Cancel"
+                      secondary_callback="plugin_event" secondary_user_data="ifs-calibrate__pick_cancel"
+                      primary_name="ifs-calibrate__mat_other" secondary_name="ifs-calibrate__mat_cancel"
+                      tertiary_name="ifs-calibrate__mat_t" quaternary_name="ifs-calibrate__mat_q"
+                      tertiary_divider_name="ifs-calibrate__mat_dt"
+                      quaternary_divider_name="ifs-calibrate__mat_dq"/>
+  </view>
+</component>

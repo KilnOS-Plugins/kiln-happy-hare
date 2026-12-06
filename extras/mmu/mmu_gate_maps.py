@@ -59,6 +59,8 @@ class MmuGateMaps:
             (VARS_MMU_GATE_SPOOL_ID,       'gate_spool_id', -1),
             (VARS_MMU_GATE_SPEED_OVERRIDE, 'gate_speed_override', 100),
             (VARS_MMU_GATE_SPOOL_RFID,     'gate_spool_rfid', ""),
+            (VARS_MMU_GATE_REMAINING_WEIGHT, 'gate_remaining_weight', -1),
+            (VARS_MMU_GATE_INITIAL_WEIGHT, 'gate_initial_weight', -1),
         ]
 
         for _, attr, default in self._gate_map_vars:
@@ -78,6 +80,8 @@ class MmuGateMaps:
         # attribution. gate_spool_rfid remains the single UID physically observed
         # at the gate; this cache contains every UID registered to its spool.
         self.gate_spool_rfid_aliases = [tuple() for _ in range(self.num_gates)]
+        self._migration_errors = []
+        self._migration_notes = []
         self.update_gate_color_rgb()
 
         # Helper RGB map used by slicer color projection / UI / LEDs
@@ -112,32 +116,22 @@ class MmuGateMaps:
         Returns:
             List[str]: any validation / length / sanity warnings encountered
         """
-        errors = []
+        errors, self._migration_errors = self._migration_errors, []
         var_manager = self.mmu.var_manager
-
-        # Load EndlessSpool config
         self.endless_spool_enabled = var_manager.get(VARS_MMU_ENABLE_ENDLESS_SPOOL, self.endless_spool_enabled)
-        endless_spool_groups = var_manager.get(VARS_MMU_ENDLESS_SPOOL_GROUPS, self.endless_spool_groups)
-        if len(endless_spool_groups) == self.num_gates:
-            self.endless_spool_groups = endless_spool_groups
-        else:
-            errors.append("Incorrect number of gates specified in %s" % VARS_MMU_ENDLESS_SPOOL_GROUPS)
-
-        # Load TTG map
-        tool_to_gate_map = var_manager.get(VARS_MMU_TOOL_TO_GATE_MAP, self.ttg_map)
-        if len(tool_to_gate_map) == self.num_gates:
-            self.ttg_map = tool_to_gate_map
-        else:
-            errors.append("Incorrect number of gates specified in %s" % VARS_MMU_TOOL_TO_GATE_MAP)
-
-        # Load gate map
-        for var, attr, _ in self._gate_map_vars:
+        lists = [(VARS_MMU_ENDLESS_SPOOL_GROUPS, 'endless_spool_groups'),
+                 (VARS_MMU_TOOL_TO_GATE_MAP, 'ttg_map')]
+        lists.extend((var, attr) for var, attr, _ in self._gate_map_vars)
+        for var, attr in lists:
             value = var_manager.get(var, getattr(self, attr))
-            if len(value) == self.num_gates:
-                setattr(self, attr, value)
+            if isinstance(value, list) and len(value) == self.num_gates:
+                setattr(self, attr, list(value))
             else:
-                errors.append("Incorrect number of gates specified with %s" % var)
+                errors.append("Invalid value or incorrect number of gates specified with %s" % var)
         self.update_gate_color_rgb()
+        if self._migration_notes:
+            self.mmu.log_warning("Warning: Persisted gate lists / unit state migrated:\n%s" % "\n".join(self._migration_notes))
+            self._migration_notes = []
 
         # Load selected gate and tool
         gate_selected = var_manager.get(VARS_MMU_GATE_SELECTED, self.mmu.gate_selected)
@@ -161,6 +155,10 @@ class MmuGateMaps:
         self.ensure_ttg_match()                    # Ensure tool/gate consistency. Will change tool if necessary
 
         return errors
+
+
+    def current_layout(self):
+        return [[unit.name, unit.num_gates] for unit in self.mmu.mmu_machine.units]
 
 
     def persist_ttg_map(self):
@@ -235,6 +233,9 @@ class MmuGateMaps:
         self.mmu.var_manager.set(VARS_MMU_GATE_SPOOL_ID, self.gate_spool_id)
         self.mmu.var_manager.set(VARS_MMU_GATE_SPEED_OVERRIDE, self.gate_speed_override)
         self.mmu.var_manager.set(VARS_MMU_GATE_SPOOL_RFID, self.gate_spool_rfid)
+        self.mmu.var_manager.set(VARS_MMU_GATE_REMAINING_WEIGHT, self.gate_remaining_weight)
+        self.mmu.var_manager.set(VARS_MMU_GATE_INITIAL_WEIGHT, self.gate_initial_weight)
+        self.mmu.var_manager.set(VARS_MMU_GATE_MAP_UNITS, self.current_layout())
         self.mmu.var_manager.write()
         self.update_t_macros()
 
@@ -437,16 +438,35 @@ class MmuGateMaps:
         if self.gate_spool_id[gate] != spool_id:
             self.gate_filament_changed(gate)
             self.gate_spool_rfid_aliases[gate] = tuple()
+            self.clear_spool_weight(gate)
         self.gate_spool_id[gate] = spool_id
         mod_gate_ids = [(gate, spool_id)]
         for i, sid in enumerate(self.gate_spool_id):
             if sid == spool_id and i != gate:
                 if sid > 0:
                     self.gate_filament_changed(i)
+                    self.clear_spool_weight(i)
                 self.gate_spool_id[i] = -1
                 self.gate_spool_rfid_aliases[i] = tuple()
                 mod_gate_ids.append((i, -1))
         return mod_gate_ids
+
+
+    def clear_spool_weight(self, gate):
+        self.gate_remaining_weight[gate] = -1
+        self.gate_initial_weight[gate] = -1
+
+
+    def spool_fill_fraction(self, gate):
+        """
+        Fraction (0-1) of the spool's filament remaining, or None if the weights aren't known.
+        """
+        if not (0 <= gate < self.num_gates):
+            return None
+        remaining, initial = self.gate_remaining_weight[gate], self.gate_initial_weight[gate]
+        if remaining < 0 or initial <= 0:
+            return None
+        return min(remaining / float(initial), 1.)
 
 
     def set_gate_filament_from_tag(self, gate, name=None, material=None, vendor=None,
@@ -752,6 +772,12 @@ class MmuGateMaps:
                 extra_fstr += " [TD: {} MEASURED COLOR: {}]".format(td, self.gate_td1_color[g] or "none")
                 rfids = ','.join(self.gate_spool_rfid_aliases[g]) or "none"
                 extra_fstr += " [RFIDS: {}]".format(rfids)
+                if self.gate_remaining_weight[g] >= 0:
+                    fraction = self.spool_fill_fraction(g)
+                    if fraction is not None:
+                        extra_fstr += " [WEIGHT: {}/{}g ({:.0f}%)]".format(self.gate_remaining_weight[g], self.gate_initial_weight[g], fraction * 100)
+                    else:
+                        extra_fstr += " [WEIGHT: {}g]".format(self.gate_remaining_weight[g])
 
             rows.append((gate_fstr, available_fstr, spool_fstr, material, temperature_fstr, color, name + speed_fstr + extra_fstr))
 
@@ -831,14 +857,18 @@ class MmuGateMaps:
                     if strategy == AUTOMAP_FILAMENT_NAME:
                         equal = self._compare_unicode(tool_to_remap[tool_field], gate_feature)
                     elif strategy == AUTOMAP_COLOR:
-                        equal = tool_to_remap[tool_field].upper().ljust(8,'F') == gate_feature.upper().ljust(8,'F')
+                        equal = (tool_to_remap[tool_field].upper().ljust(8,'F') == gate_feature.upper().ljust(8,'F')
+                                 and self._material_matches(tool_to_remap['material'], self.gate_material[gn]))
                     else:
                         equal = tool_to_remap[tool_field] == gate_feature
                     if equal:
                         remaps.append("T%s --> G%s (%s)" % (tool, gn, gate_feature))
                         self.mmu.wrap_gcode_command("MMU_TTG_MAP TOOL=%d GATE=%d QUIET=1" % (tool, gn))
                 if not remaps:
-                    errors.append("No gates found for tool %s with %s %s" % (tool, strategy_str, tool_to_remap[tool_field]))
+                    material_str = ""
+                    if strategy == AUTOMAP_COLOR and self._normalize_material(tool_to_remap['material']):
+                        material_str = " (material %s)" % tool_to_remap['material']
+                    errors.append("No gates found for tool %s with %s %s%s" % (tool, strategy_str, tool_to_remap[tool_field], material_str))
 
             # 'colors' search for closest
             elif strategy == AUTOMAP_CLOSEST_COLOR:
@@ -915,6 +945,25 @@ class MmuGateMaps:
         return a == b
 
 
+    # Unset material on either side ("" or slicer's "unknown") matches anything
+    def _normalize_material(self, material):
+        material = (material or "").strip().replace('#', '').lower()
+        return "" if material == "unknown" else material
+
+    def _material_matches(self, tool_material, gate_material):
+        tm = self._normalize_material(tool_material)
+        gm = self._normalize_material(gate_material)
+        return not tm or not gm or tm == gm
+
+    # Base material family is the leading name, e.g. "PLA Silk", "PLA-CF" and "PLA+" are all "pla"
+    def material_family(self, material):
+        return re.split(r"[\s\-+_/]", self._normalize_material(material), maxsplit=1)[0]
+
+    # Different families, or known to/from unknown, count as a change. Unknown to unknown doesn't
+    def is_material_change(self, from_material, to_material):
+        return self.material_family(from_material) != self.material_family(to_material)
+
+
     def restore_automap_option(self, skip=False):
         self.slicer_tool_map['skip_automap'] = skip
 
@@ -936,6 +985,8 @@ class MmuGateMaps:
         self.gate_spool_id = list(self.gate_spool_id)
         self.gate_speed_override = list(self.gate_speed_override)
         self.gate_spool_rfid = list(self.gate_spool_rfid)
+        self.gate_remaining_weight = list(self.gate_remaining_weight)
+        self.gate_initial_weight = list(self.gate_initial_weight)
 
 
     def get_status(self, eventtime):
@@ -957,6 +1008,8 @@ class MmuGateMaps:
             'gate_spool_id': self.gate_spool_id,
             'gate_speed_override': self.gate_speed_override,
             'gate_spool_rfid': self.gate_spool_rfid,
+            'gate_remaining_weight': self.gate_remaining_weight,
+            'gate_initial_weight': self.gate_initial_weight,
             'gate_color_rgb': self.gate_color_rgb,
 
             'slicer_tool_map': self.slicer_tool_map,

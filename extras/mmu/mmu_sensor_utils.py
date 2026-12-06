@@ -370,13 +370,14 @@ class MmuSensor:
         insert_remove_in_print=False,
         button_handler=None,
         register=True,
+        short_name=True,
     ):
         self.printer = config.get_printer()
         name = self.name = "%s_%d" % (name_prefix, gate) if gate is not None else name_prefix
         self.registration_name = name
 
         # Simple way to shorten the Mailsail/Fluidd displayed names if only a single mmu unit
-        if register and len(config.getsection('mmu_machine').getlist('units')) == 1:
+        if register and short_name and len(config.getsection('mmu_machine').getlist('units')) == 1:
             self.registration_name = name.split(':', 1)[-1]
 
         gate_arg = (" GATE=%d" % gate) if gate is not None else ""
@@ -423,7 +424,11 @@ class MmuSwitchSensor(MmuSensor):
         if switch_pin is not None:
             buttons = self.printer.load_object(config, 'buttons')
             # TODO debounce_delay will be read for supplied config, could this solve mmu_entry flutter issue?
-            buttons.register_debounce_button(switch_pin, self._button_handler, config)
+            if hasattr(buttons, 'register_debounce_button'):
+                buttons.register_debounce_button(switch_pin, self._button_handler, config)
+            else:
+                # Klipper before v0.12.0-460 (e.g. RatOS) has no debounce support
+                buttons.register_buttons([switch_pin], self._button_handler)
 
 
     # Handler for digital switch sensors to update state

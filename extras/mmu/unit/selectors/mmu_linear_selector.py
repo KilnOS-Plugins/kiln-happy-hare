@@ -51,6 +51,11 @@ class LinearSelectorParameters(TunableParametersBase):
         # per session before trusting a persisted position
         ParamSpec('selector_home_backoff',  'float',    0.0, section="SELECTOR", limits=dict(minval=0.0)),
         ParamSpec('selector_home_travel',   'float',   45.0, section="SELECTOR", limits=dict(above=0.0)),
+        # For a selector without a servo whose carriage itself grips the filament (the AD5X IFS cam): this far
+        # past a gate's offset (before it, for a gate at the far end of the rail) no gate is gripped. With
+        # 'filament_always_gripped: 0' releasing moves there and gripping moves back. 0: gate positions
+        # always grip and releasing does nothing
+        ParamSpec('selector_release_offset','float',    0.0, section="SELECTOR", limits=dict(minval=0.0)),
 
         ParamSpec('cad_gate0_pos',          'float', lambda self: self._cad_default('cad_gate0_pos'),          section="CAD", limits=dict(minval=0.0), hidden=True),
         ParamSpec('cad_gate_width',         'float', lambda self: self._cad_default('cad_gate_width'),         section="CAD", limits=dict(above=0.0),  hidden=True),
@@ -142,6 +147,7 @@ class LinearSelector(PhysicalSelector):
 
         self.bypass_offset = -1 # Required for get_status() success during init()
         self._session_homed = False
+        self._grip_state = FILAMENT_UNKNOWN_STATE # Carriage at the gate (drive) or past it (release)
 
         self.selector_stepper_name = mmu_unit.config.get('selector_stepper') # Name of selector stepper
         stepper_section = f"mmu_stepper {self.selector_stepper_name}"
@@ -259,7 +265,55 @@ class LinearSelector(PhysicalSelector):
             self.filament_hold_move()
             position = self._gate_position(lgate)
             if position is not None:
+                self._grip_state = FILAMENT_UNKNOWN_STATE
                 self._select_position(position)
+                self._grip_state = FILAMENT_DRIVE_STATE
+
+
+    def filament_drive(self, buzz_gear=True):
+        self._grip_release(release=False)
+
+
+    def filament_release(self, measure=False):
+        if not self.mmu_unit.filament_always_gripped:
+            self._grip_release(release=True)
+        return 0. # Fake encoder movement
+
+
+    def get_filament_grip_state(self):
+        if self.p.selector_release_offset <= 0:
+            return FILAMENT_DRIVE_STATE # Gate positions always grip
+        return self._grip_state
+
+
+    def _grip_release(self, release=False):
+        """
+        Move the carriage to the selected gate (grip) or selector_release_offset past it (release), when the
+        selector has a release position. Lazy: nothing moves when the carriage is already there
+        """
+        if self.p.selector_release_offset <= 0:
+            return
+        gate = self.mmu.gate_selected
+        if gate < 0 or not self.mmu_unit.manages_gate(gate) or not self.is_homed:
+            return
+        position = self._gate_position(self.mmu_unit.local_gate(gate))
+        if position is None:
+            return
+        state = FILAMENT_RELEASE_STATE if release else FILAMENT_DRIVE_STATE
+        if self._grip_state == state:
+            return
+        target = position
+        if release:
+            # Past the gate, or before it when that runs into the far end of the rail (the last gate)
+            far_end = max(self.selector_offsets) + (self.p.cad_last_gate_offset or 0.)
+            target = position + self.p.selector_release_offset
+            if target > far_end:
+                target = position - self.p.selector_release_offset
+        self.mmu.log_trace("Moving selector to %s position" % ("filament release" if release else "filament grip"))
+        with self.mmu.wrap_action(ACTION_SELECTING):
+            self._grip_state = FILAMENT_UNKNOWN_STATE # Until the move has completed
+            self._select_position(target)
+        self._grip_state = state
 
 
     def _restore_gate(self, lgate):
@@ -277,6 +331,7 @@ class LinearSelector(PhysicalSelector):
     def disable_motors(self):
         self.selector_stepper.do_enable(False)
         self._session_homed = False
+        self._grip_state = FILAMENT_UNKNOWN_STATE
 
         # Assume that if disabling motor then the position will be modified. Clears the persisted
         # gate too so the pair stays correlated -- see _invalidate_persisted_position()
@@ -559,6 +614,7 @@ class LinearSelector(PhysicalSelector):
                 self.selector_stepper.do_home_rail()
             self.is_homed = True
             self._session_homed = True
+            self._grip_state = FILAMENT_UNKNOWN_STATE
             self.var_manager.set(VARS_MMU_SELECTOR_LAST_POS, 0, namespace=self.mmu_unit.name)
 
         except Exception as e:
@@ -594,7 +650,7 @@ class LinearSelector(PhysicalSelector):
                             found = self.mmu.check_filament_in_gate()
                             if not found:
                                 # Push filament into view of the gate endstop
-                                _,_,measured,_ = self.mmu.move_filament("Locating filament", self.mmu_unit.p.gate_parking_distance + self.mmu_unit.p.gate_endstop_to_encoder + 10.)
+                                _,_,measured,_ = self.mmu.move_filament("Locating filament", -self.mmu_unit.p.gate_parking_distance + max(0., self.mmu_unit.p.gate_endstop_to_encoder) + 10.)
                                 if self.mmu_unit.has_encoder() and measured < self.mmu_unit.encoder.movement_min():
                                     raise MmuError("Unblocking selector failed because unable to move filament to clear")
 
@@ -720,6 +776,7 @@ class LinearSelector(PhysicalSelector):
     def _restore_position(self, position):
         self.selector_stepper.do_set_position(position)
         self.enable_motors()
+        self._grip_state = FILAMENT_UNKNOWN_STATE # Gripping or released: the next grip or release moves
 
 
 
@@ -853,6 +910,6 @@ class MmuCalibrateSelectorCommand(BaseCommand):
                     selector.disable_motors()
 
         except MmuError as ee:
-            mmu.handle_mmu_error(str(ee))
+            mmu.handle_mmu_error(ee)
         finally:
             mmu.calibrating = False
