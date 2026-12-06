@@ -89,6 +89,10 @@ import time
 ENCODER = 'mmu_encoder ifs_encoder_%d'
 CAL_VAR = 'ifs_hh_calibrated'
 SLOTS_VAR = 'ifs_hh_slots'   # per slot: the last saved gear measurement
+# Happy Hare's CALIBRATED_ESSENTIAL (gear 0, encoder, selector, tubes): what
+# MMU_LOAD checks before it moves anything
+HH_ESSENTIAL = 0b01111
+HH_REASON_MAX = 400       # characters of Happy Hare's errors in a failure
 GEAR_REPEATS = 3           # gear runs, each after a fast pull back
 CHECK_LEN = 100.           # mm, the synced check's run
 AGREE_K = 3.               # runs must agree within K x their combined error
@@ -257,6 +261,11 @@ class IfsCalibrate:
         self.work = None
         self.do_bowden = self.do_check = self.do_gears = 1
         self.validate = 0
+        # Happy Hare reports a refusal ('!! ...') and returns without moving
+        # or pausing: keep what it says during each command, for the failure
+        self.capture = False
+        self.hh_errors = []
+        self.gcode.register_output_handler(self._output)
         self.gcode.register_command('IFS_CALIBRATE', self.cmd_IFS_CALIBRATE,
                                     desc=self.cmd_IFS_CALIBRATE_help)
         self.printer.register_event_handler('klippy:ready', self._ready)
@@ -310,6 +319,29 @@ class IfsCalibrate:
             self.gcode.respond_raw("// " + line)
 
     # Helpers
+    def _output(self, msg):
+        if self.capture and msg.startswith('!!'):
+            self.hh_errors.append(msg[2:].strip())
+
+    def _hh_reason(self):
+        text = ' / '.join(' '.join(e.split()) for e in self.hh_errors)
+        if len(text) > HH_REASON_MAX:
+            text = text[:HH_REASON_MAX - 3] + '...'
+        return text
+
+    def _hh_blocked(self, slots):
+        """True if Happy Hare would refuse to load these slots (it lists
+        the missing steps itself)"""
+        mmu = self.printer.lookup_object('mmu', None)
+        try:
+            cal = mmu.mmu_unit(slots[0]).calibrator
+            return bool(cal.check_if_not_calibrated(
+                HH_ESSENTIAL, silent=False, check_gates=list(slots)))
+        except Exception:
+            # Another Happy Hare: MMU_LOAD's own refusal is reported anyway
+            logging.exception("ifs_calibrate: Happy Hare calibration check")
+            return False
+
     def _printing(self):
         ps = self.printer.lookup_object('print_stats', None)
         if ps is None:
@@ -336,12 +368,17 @@ class IfsCalibrate:
         if self.abort:
             raise Abort()
         logging.info("ifs_calibrate: %s", script)
-        if self.in_command:
-            # Inside a G-code command (IFS_WHEEL_TIME): it holds the G-code
-            # lock, which run_script would wait for forever
-            self.gcode.run_script_from_command(script)
-        else:
-            self.gcode.run_script(script)
+        self.hh_errors = []
+        self.capture = True
+        try:
+            if self.in_command:
+                # Inside a G-code command (IFS_WHEEL_TIME): it holds the
+                # G-code lock, which run_script would wait for forever
+                self.gcode.run_script_from_command(script)
+            else:
+                self.gcode.run_script(script)
+        finally:
+            self.capture = False
         # Happy Hare reports most failures in its log and pauses rather
         # than raising: stop at once then
         st = self._mmu_status()
@@ -353,6 +390,10 @@ class IfsCalibrate:
     def _expect(self, what, field, value):
         got = self._mmu_status().get(field)
         if got != value:
+            why = self._hh_reason()
+            if why:
+                raise Exception("%s didn't complete. Happy Hare: %s"
+                                % (what, why))
             raise Exception("%s didn't complete (%s is %s)" % (what, field,
                                                                got))
 
@@ -784,6 +825,11 @@ class IfsCalibrate:
         if not slots:
             raise gcmd.error("No slot has filament: put filament in the "
                              "slots first")
+        # Before heating: Happy Hare won't load an MMU it counts as
+        # uncalibrated, and IFS_CALIBRATE's first step is a load
+        if self._hh_blocked(slots):
+            raise gcmd.error("IFS calibration can't start: Happy Hare won't "
+                             "load until the steps above are done")
         for s in slots:
             try:
                 self._encoder(s)

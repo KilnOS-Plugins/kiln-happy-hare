@@ -255,3 +255,96 @@ class SeedTubes(unittest.TestCase):
         d = self.run_seed({'mmu_ifs_bowden_lengths': [612.3, -1, 598.0, 601.0],
                            'mmu_ifs_bowden_home': 'none'})
         self.assertEqual(d['mmu_ifs_bowden_lengths'], [612.3, -1, 598.0, 601.0])
+
+
+class HappyHareRefusals(unittest.TestCase):
+    """Happy Hare refuses a load by printing '!! ...' and returning: the
+    failure says why, and a calibration it would refuse doesn't start."""
+
+    WARNING = ("!! Warning: Calibration steps are not complete for MMU ifs:\n"
+               "Required:\n- Use MMU_CALIBRATE_GEAR (on first gate)")
+
+    def cal(self, says=(), status=None):
+        c = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        c.abort, c.in_command, c.capture, c.hh_errors = False, False, False, []
+        st = status or {'filament_pos': 0, 'gate': 0}
+        c._mmu_status = lambda: st
+        def run_script(script):
+            for m in says:
+                c._output(m)
+        c.gcode = type('G', (), {'run_script': staticmethod(run_script)})()
+        return c
+
+    def test_refused_load_says_why(self):
+        c = self.cal([self.WARNING, "// not an error"])
+        c._run("MMU_LOAD")
+        with self.assertRaises(Exception) as cm:
+            c._expect("Loading slot 1", 'filament_pos', 7)
+        msg = str(cm.exception)
+        self.assertIn("Loading slot 1 didn't complete. Happy Hare: Warning: "
+                      "Calibration steps are not complete", msg)
+        self.assertIn("MMU_CALIBRATE_GEAR", msg)
+        self.assertNotIn("not an error", msg)
+        self.assertNotIn("\n", msg)
+
+    def test_silent_failure_names_the_field(self):
+        c = self.cal()
+        c._run("MMU_LOAD")
+        with self.assertRaises(Exception) as cm:
+            c._expect("Loading slot 1", 'filament_pos', 7)
+        self.assertIn("(filament_pos is 0)", str(cm.exception))
+
+    def test_only_the_last_command_counts(self):
+        c = self.cal([self.WARNING])
+        c._run("MMU_SELECT GATE=0")
+        c.gcode.run_script = staticmethod(lambda script: None)
+        c._run("MMU_LOAD")
+        self.assertEqual(c.hh_errors, [])
+
+    def test_errors_outside_a_command_are_ignored(self):
+        c = self.cal()
+        c._output("!! someone else's error")
+        self.assertEqual(c.hh_errors, [])
+
+    def test_long_reasons_are_cut(self):
+        c = self.cal(["!! " + "x" * 1000])
+        c._run("MMU_LOAD")
+        self.assertEqual(len(c._hh_reason()), ic.HH_REASON_MAX)
+
+    def blocked(self, calibrator):
+        c = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        unit = type('U', (), {'calibrator': calibrator})()
+        mmu = type('M', (), {'mmu_unit': lambda self, g: unit})()
+        c.printer = type('P', (), {'lookup_object': lambda self, n, d=None: mmu})()
+        return c._hh_blocked([0, 2])
+
+    def test_uncalibrated_unit_is_refused_before_heating(self):
+        seen = {}
+        class Cal:
+            def check_if_not_calibrated(self, required, silent, check_gates):
+                seen.update(required=required, silent=silent, gates=check_gates)
+                return True
+        self.assertTrue(self.blocked(Cal()))
+        self.assertEqual(seen, {'required': 0b01111, 'silent': False, 'gates': [0, 2]})
+
+    def test_calibrated_unit_starts(self):
+        class Cal:
+            def check_if_not_calibrated(self, *a, **kw):
+                return False
+        self.assertFalse(self.blocked(Cal()))
+
+    def test_another_happy_hare_doesnt_block(self):
+        self.assertFalse(self.blocked(object()))
+
+
+class IfsConfig(unittest.TestCase):
+    """A fresh install loads: IFS_CALIBRATE stands in for Happy Hare's gear
+    and encoder calibration."""
+
+    def test_gear_and_encoder_steps_are_skipped(self):
+        import configparser
+        cp = configparser.RawConfigParser(strict=False, inline_comment_prefixes=('#', ';'))
+        cp.read(os.path.join(os.path.dirname(__file__), '..', 'plugin', 'mmu-flashforge-ifs.cfg'))
+        sec = cp['mmu_unit_parameters ifs']
+        self.assertEqual(sec.get('skip_cal_rotation_distance'), '1')
+        self.assertEqual(sec.get('skip_cal_encoder'), '1')
