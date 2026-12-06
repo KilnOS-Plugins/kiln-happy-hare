@@ -348,3 +348,43 @@ class IfsConfig(unittest.TestCase):
         sec = cp['mmu_unit_parameters ifs']
         self.assertEqual(sec.get('skip_cal_rotation_distance'), '1')
         self.assertEqual(sec.get('skip_cal_encoder'), '1')
+
+
+class FreshInstall(unittest.TestCase):
+    """A variables file Happy Hare has never written: it starts, and the
+    selector gets its CAD positions."""
+
+    def run_selector(self, data, cad=(0.0, 10.24)):
+        c = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        c.unit, c.seeded, c.cad = 'ifs', [], cad
+        v = SeedTubes.Vars(data)
+        machine = type('M', (), {'var_manager': v})()
+        c.printer = type('P', (), {'lookup_object': lambda self, n, d=None: machine})()
+        c._seed_selector()
+        return v.data
+
+    def test_nothing_saved_gets_the_cad_positions(self):
+        d = self.run_selector({})
+        self.assertEqual(d['mmu_ifs_selector_offsets'], [0.0, 10.24, 20.48, 30.72])
+
+    def test_uncalibrated_slots_get_cad_and_calibrated_ones_are_kept(self):
+        d = self.run_selector({'mmu_ifs_selector_offsets': [0.3, -1, 20.1, -1]})
+        self.assertEqual(d['mmu_ifs_selector_offsets'], [0.3, 10.24, 20.1, 30.72])
+
+    def test_a_calibrated_selector_is_not_written(self):
+        data = {'mmu_ifs_selector_offsets': [0.3, 10.5, 20.1, 30.9]}
+        c = self.run_selector(dict(data))
+        self.assertEqual(c, data)
+
+    def test_no_cad_in_the_config_does_nothing(self):
+        self.assertEqual(self.run_selector({}, cad=(None, 10.24)), {})
+
+    def test_revision_is_added_once(self):
+        c = ic.IfsCalibrate.__new__(ic.IfsCalibrate)
+        c.seeded = []
+        sv = type('SV', (), {'allVariables': {'zoffset': {'z': 0.05}}})()
+        c._seed_revision(sv)
+        self.assertEqual(sv.allVariables['mmu__revision'], 0)
+        sv.allVariables['mmu__revision'] = 3
+        c._seed_revision(sv)
+        self.assertEqual(sv.allVariables['mmu__revision'], 3)

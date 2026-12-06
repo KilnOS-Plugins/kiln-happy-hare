@@ -246,6 +246,21 @@ class IfsCalibrate:
         self.seeded = []
         self.printer.register_event_handler('klippy:connect',
                                             self._seed_tubes)
+        # Before a selector is calibrated: the IFS's cam homes to an endstop
+        # and its slots sit at the CAD positions of the unit's config
+        self.cad = None
+        unit_params = 'mmu_unit_parameters %s' % (self.unit,)
+        if config.has_section(unit_params):
+            sec = config.getsection(unit_params)
+            self.cad = (sec.getfloat('cad_gate0_pos', None),
+                        sec.getfloat('cad_gate_width', None))
+        self.printer.register_event_handler('klippy:connect',
+                                            self._seed_selector)
+        # Happy Hare refuses to start ("mmu_vars.cfg not found") without its
+        # revision variable, which only its installer writes: a Kiln OS
+        # variables file has none until Happy Hare has run once
+        self._seed_revision(self.printer.load_object(config,
+                                                     'save_variables'))
         self.remind = config.getboolean('remind', True)
         self.state = 'idle'
         self.phase = 'idle'
@@ -619,6 +634,40 @@ class IfsCalibrate:
         self.seeded.append(variables.namespace(name, self.unit))
         logging.info("ifs_calibrate: no tube length saved: %s = %s",
                      self.seeded[-1], [self.default_tube] * n)
+
+    def _seed_revision(self, sv):
+        variables = getattr(sv, 'allVariables', None)
+        if variables is not None and 'mmu__revision' not in variables:
+            variables['mmu__revision'] = 0
+            self.seeded.append('mmu__revision')
+            logging.info("ifs_calibrate: no Happy Hare variables yet: "
+                         "mmu__revision = 0")
+
+    def _seed_selector(self):
+        """Give each slot without a calibrated selector position its CAD
+        position, staged at connect like the tube length. Never overwrites a
+        saved position."""
+        if not self.cad or None in self.cad:
+            return
+        machine = self.printer.lookup_object('mmu_machine', None)
+        variables = getattr(machine, 'var_manager', None)
+        if variables is None:
+            return
+        name = 'mmu_selector_offsets'
+        offsets = variables.get(name, None, namespace=self.unit)
+        n = len(offsets) if isinstance(offsets, (list, tuple)) and offsets \
+            else 4
+        old = list(offsets) if isinstance(offsets, (list, tuple)) \
+            else [-1] * n
+        gate0, width = self.cad
+        new = [x if isinstance(x, (int, float)) and x >= 0
+               else round(gate0 + i * width, 3) for i, x in enumerate(old)]
+        if new == old:
+            return
+        variables.set(name, new, namespace=self.unit, write=True)
+        self.seeded.append(variables.namespace(name, self.unit))
+        logging.info("ifs_calibrate: selector positions from CAD: %s = %s",
+                     self.seeded[-1], new)
 
     def _gear_rd(self, slot):
         rds = self._variables().get('mmu_ifs_gear_rotation_distances')
