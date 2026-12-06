@@ -3,7 +3,7 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
-## v4.2.0.1 (unreleased)
+## v4.2.0.1 (2026-12-05)
 
 **Happy Hare 4.2.0.** The plugin moves from Happy Hare v4.1.0 to v4.2.0 (upstream's release notes:
 [moggieuk/Happy-Hare](https://github.com/moggieuk/Happy-Hare/releases)), with the AD5X IFS changes carried over.
