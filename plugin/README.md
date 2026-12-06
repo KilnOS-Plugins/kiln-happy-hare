@@ -63,8 +63,8 @@ Happy Hare counts gates from 0: gate 0 is slot 1, gate 3 is slot 4.
 **`Calibration steps are not complete for MMU ifs`**, and nothing loads (or
 `IFS_CALIBRATE` stops at `Loading slot 1 didn't complete`).
 Happy Hare refuses to load until it has saved calibration values, and plugin
-versions before v4.1.0.6 / v4.2.0.1-rc6 don't tell it that `IFS_CALIBRATE`
-replaces those steps. Update the plugin, `RESTART`, then run `IFS_CALIBRATE`.
+versions before v4.2.0.1 don't tell it that `IFS_CALIBRATE` replaces those
+steps. Update the plugin, `RESTART`, then run `IFS_CALIBRATE`.
 
 **`Happy Hare isn't calibrated for this IFS yet: run IFS_CALIBRATE`**.
 A reminder at each Klipper start until `IFS_CALIBRATE` has run once. Without

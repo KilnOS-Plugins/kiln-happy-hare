@@ -38,7 +38,17 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 - **A fresh install loads.** Happy Hare refused to load until its own gear and encoder calibration
   had run, so on a fresh install nothing loaded and `IFS_CALIBRATE` stopped at its first load
   (`Loading slot 1 didn't complete`). `IFS_CALIBRATE` now stands in for those steps, and Happy
-  Hare's "Calibration steps are not complete" warning ends with what to run on the IFS.
+  Hare's "Calibration steps are not complete" warning ends with what to run on the IFS. On a
+  variables file Happy Hare has never written, Klipper no longer stops with "mmu_vars.cfg not
+  found", and the selector starts at the IFS's slot positions instead of refusing to select.
+- **Faster insert-and-go with another slot loaded.** A spool pushed into a free slot used to feed
+  its whole tube in 5 mm steps, each waiting for the wheel: about 3.5 minutes. It now feeds in one
+  move that stops when the slot's wheel stops turning: about 50 seconds.
+- **Ejecting a slot keeps the loaded one loaded.** `MMU_EJECT` of a slot while another
+  was loaded marked the IFS unloaded, with filament still in the extruder.
+- **Insert-and-go after a start doesn't pause.** Kiln OS's toolhead sensor started switched on, so
+  parking a newly inserted strand off it paused the printer. It now starts off unless a slot is
+  loaded.
 - **`IFS_CALIBRATE` says why it stopped.** When Happy Hare refuses a step without pausing, the
   failure carries Happy Hare's own message instead of an internal state, and a calibration Happy
   Hare would refuse doesn't start (or heat the nozzle).
