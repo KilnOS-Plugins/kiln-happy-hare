@@ -46,6 +46,11 @@ Fluidd lists it under updates afterwards; after an update, `RESTART` Klipper
 (Kiln OS's Moonraker can't restart it for you).
 `DISABLE_PLUGIN NAME=happy-hare` goes back to Kiln's IFS driver.
 
+Keep Kiln's `[save_variables]` file (`variables.cfg`): don't change its
+`filename`. Happy Hare saves its calibration there too. Its messages name
+`mmu_vars.cfg`, Happy Hare's usual file, but on Kiln OS the values go to
+`variables.cfg`.
+
 ## Slicer
 
 Start G-code (OrcaSlicer):
@@ -65,6 +70,14 @@ Happy Hare counts gates from 0: gate 0 is slot 1, gate 3 is slot 4.
 Happy Hare refuses to load until it has saved calibration values, and plugin
 versions before v4.2.0.1 don't tell it that `IFS_CALIBRATE` replaces those
 steps. Update the plugin, `RESTART`, then run `IFS_CALIBRATE`.
+
+**`... not found in mmu_vars.cfg. Probably not calibrated yet`**.
+Happy Hare hasn't saved that value yet; `IFS_CALIBRATE` saves it. On Kiln
+OS Happy Hare saves into Kiln's `variables.cfg`, whatever the message says:
+don't point `[save_variables]` at `mmu_vars.cfg`. That moves Kiln's own saved
+values (Z offset, bed centre, Z mode, IFS state) to the new file, and Kiln
+then seems to have forgotten them. If you changed it, set `filename` back to
+Kiln's `variables.cfg` and restart Klipper.
 
 **`Happy Hare isn't calibrated for this IFS yet: run IFS_CALIBRATE`**.
 A reminder at each Klipper start until `IFS_CALIBRATE` has run once. Without
