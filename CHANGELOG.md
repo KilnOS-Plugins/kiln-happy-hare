@@ -3,6 +3,12 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
+## v4.2.0.2 (2026-12-06)
+
+- **`IFS_EJECT_ALL` ejects the loaded slot too.** It unloaded the slot loaded at the toolhead but
+  left its strand parked above the combiner; only the other slots went back to their inlets. It now
+  unloads that slot and pulls it back to its inlet first, then ejects the others.
+
 ## v4.2.0.1 (2026-12-05)
 
 **Happy Hare 4.2.0.** The plugin moves from Happy Hare v4.1.0 to v4.2.0 (upstream's release notes:
