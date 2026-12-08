@@ -22,6 +22,10 @@ AD5X IFS on Kiln OS, in place of Kiln's own `[ifs]` driver.
   same at any time; the cam grips again before the IFS moves filament.
 - **Eject all:** `IFS_EJECT_ALL` unloads the toolhead and pulls every slot's
   strand back past the gear, loose in its inlet, to replace all four spools.
+- **Unload at the end of a print:** `IFS_SET UNLOAD_AT_END=1` makes
+  `PRINT_END` cut the strand and park it above the combiner before Kiln OS's
+  end. Off by default: the last tool stays loaded for the next print.
+  `IFS_SET` alone shows the setting.
 - **No heating to unload:** the toolhead cutter cuts cold filament, and the cut
   strand comes out with the IFS and extruder together. Only loading heats.
 - **Kiln names:** `T0`-`T3`, `IFS_LOAD`, `IFS_UNLOAD`, `IFS_SWAP`,
@@ -46,6 +50,11 @@ Fluidd lists it under updates afterwards; after an update, `RESTART` Klipper
 (Kiln OS's Moonraker can't restart it for you).
 `DISABLE_PLUGIN NAME=happy-hare` goes back to Kiln's IFS driver.
 
+Keep Kiln's `[save_variables]` file (`variables.cfg`): don't change its
+`filename`. Happy Hare saves its calibration there too. Its messages name
+`mmu_vars.cfg`, Happy Hare's usual file, but on Kiln OS the values go to
+`variables.cfg`.
+
 ## Slicer
 
 Start G-code (OrcaSlicer):
@@ -54,7 +63,8 @@ Start G-code (OrcaSlicer):
 PRINT_START BED=[bed_temperature_initial_layer_single] EXTRUDER=[nozzle_temperature_initial_layer] TOOL=[initial_tool]
 ```
 
-Filament change G-code: `T[next_extruder]`. End G-code: `PRINT_END`.
+Filament change G-code: `T[next_extruder]`. End G-code: `PRINT_END` (with
+`IFS_SET UNLOAD_AT_END=1` it also parks the strand above the combiner).
 
 ## Troubleshooting
 
@@ -65,6 +75,14 @@ Happy Hare counts gates from 0: gate 0 is slot 1, gate 3 is slot 4.
 Happy Hare refuses to load until it has saved calibration values, and plugin
 versions before v4.2.0.1 don't tell it that `IFS_CALIBRATE` replaces those
 steps. Update the plugin, `RESTART`, then run `IFS_CALIBRATE`.
+
+**`... not found in mmu_vars.cfg. Probably not calibrated yet`**.
+Happy Hare hasn't saved that value yet; `IFS_CALIBRATE` saves it. On Kiln
+OS Happy Hare saves into Kiln's `variables.cfg`, whatever the message says:
+don't point `[save_variables]` at `mmu_vars.cfg`. That moves Kiln's own saved
+values (Z offset, bed center, Z mode, IFS state) to the new file, and Kiln
+then seems to have forgotten them. If you changed it, set `filename` back to
+Kiln's `variables.cfg` and restart Klipper.
 
 **`Happy Hare isn't calibrated for this IFS yet: run IFS_CALIBRATE`**.
 A reminder at each Klipper start until `IFS_CALIBRATE` has run once. Without

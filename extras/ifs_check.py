@@ -116,6 +116,9 @@ class IfsCheck:
         if not cal:
             problems.append("IFS_CALIBRATE hasn't run")
 
+        lines.append("Unload at print end: %s" % (
+            "on" if v.get('ifs_unload_at_end') else "off"))
+
         sensors = st.get('sensors') or {}
         th = sensors.get('toolhead')
         lines.append("Toolhead: %s, gate %s, toolhead sensor %s" % (
