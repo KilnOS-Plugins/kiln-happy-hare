@@ -3,6 +3,16 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
+## v4.2.0.4 (unreleased)
+
+- **No more extruder skipping at the end of a tool change's load.** The cutter leaves about 42 mm
+  of the previous strand in the hotend. Happy Hare didn't know about it, so each load pushed it out
+  through the nozzle at load speed (15 mm/s, about 36 mm3/s), and the extruder skipped (a ticking
+  sound at the end of the load). The cutter now tells Happy Hare where it cut: the load stops 10 mm
+  short of that piece, and the purge pushes the gap and the piece out at purge speed (5 mm/s) before
+  its usual 40 mm. A tool change's purge is now about 92 mm instead of 40, and the load is that
+  much shorter.
+
 ## v4.2.0.3 (2026-12-08)
 
 - **Unload at the end of a print, if you want it.** `IFS_SET UNLOAD_AT_END=1` makes `PRINT_END` cut
