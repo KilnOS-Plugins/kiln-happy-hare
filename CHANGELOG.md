@@ -3,6 +3,14 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
+## v4.2.0.3 (unreleased)
+
+- **Unload at the end of a print, if you want it.** `IFS_SET UNLOAD_AT_END=1` makes `PRINT_END` cut
+  the strand and park it above the combiner, then run Kiln OS's end (retract, lift, park, heaters
+  off). It is saved in `variables.cfg`; `IFS_SET UNLOAD_AT_END=0` turns it off again, and `IFS_SET`
+  alone shows it. Off by default, as before: the last tool stays loaded, so a next print with the
+  same tool starts without a load. `IFS_CHECK` shows the setting.
+
 ## v4.2.0.2 (2026-12-06)
 
 - **`IFS_EJECT_ALL` ejects the loaded slot too.** It unloaded the slot loaded at the toolhead but
