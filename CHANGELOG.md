@@ -3,7 +3,7 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
-## v4.2.0.3 (unreleased)
+## v4.2.0.3 (2026-12-08)
 
 - **Unload at the end of a print, if you want it.** `IFS_SET UNLOAD_AT_END=1` makes `PRINT_END` cut
   the strand and park it above the combiner, then run Kiln OS's end (retract, lift, park, heaters
