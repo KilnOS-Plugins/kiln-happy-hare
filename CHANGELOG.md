@@ -3,7 +3,7 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
-## v4.2.0.4 (unreleased)
+## v4.2.0.4 (2026-12-08)
 
 - **No more extruder skipping at the end of a tool change's load.** The cutter leaves about 42 mm
   of the previous strand in the hotend. Happy Hare didn't know about it, so each load pushed it out
