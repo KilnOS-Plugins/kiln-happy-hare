@@ -3,6 +3,23 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
+## v4.2.0.5 (2026-12-08)
+
+- **Gentler moves at the purge box and the cutter, as Kiln OS v1.2.2.** Kiln OS v1.2.2 moves at
+  the purge box at 5000 mm/s² at most (`_KILN_BOX_MOTION`), after layer shifts were reported after
+  colour changes: the box is a mm or two from the end of Y's travel. The plugin's own moves there
+  now do the same on Kiln OS v1.2.2 and later: the way into the box, the cut (out of the box to the
+  cutter and back) and the way out of the box after a tool change. The print's limits come back
+  after them, and the head still returns exactly where the print stopped. On older Kiln OS they
+  run as before.
+- **No sideways move inside the purge box.** The plugin's moves change X only outside the box
+  (at Y 220 plus the box's offset or less) and enter it along Y. A tool change while Kiln's pause
+  parked the head in the box goes back to that spot the same way; before, the head went
+  diagonally from the brush into the box.
+- **The purge box spot from Kiln OS.** The cut went back to the box at unit.cfg's offset and
+  missed a box moved with `TRASH_OFFSET`. It now uses Kiln's spot (`_PURGE_BOX_POS`), which from
+  v1.2.2 is also kept 1 mm or more inside Y's travel.
+
 ## v4.2.0.4 (2026-12-08)
 
 - **No more extruder skipping at the end of a tool change's load.** The cutter leaves about 42 mm
