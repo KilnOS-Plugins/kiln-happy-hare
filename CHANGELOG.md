@@ -3,7 +3,7 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
-## v4.2.0.5 (unreleased)
+## v4.2.0.5 (2026-12-16)
 
 - **Works with Klipper v0.14.0 (Kiln OS v1.3.0-rc6 and later).** Klipper v0.14.0 changed how a
   stepper's motion is set up, and the plugin's v4.2.0.4 and older stop Klipper at start with
