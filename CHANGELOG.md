@@ -3,8 +3,13 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
-## v4.2.0.5 (2026-12-08)
+## v4.2.0.5 (unreleased)
 
+- **Works with Klipper v0.14.0 (Kiln OS v1.3.0-rc6 and later).** Klipper v0.14.0 changed how a
+  stepper's motion is set up, and the plugin's v4.2.0.4 and older stop Klipper at start with
+  `expects 3 arguments, got 1`. The plugin now uses Happy Hare v4.2.0-kiln.6, which carries
+  upstream Happy Hare's fix (moggieuk/Happy-Hare#1662) and works with the old and the new
+  Klipper: update the plugin before or together with Kiln OS.
 - **Gentler moves at the purge box and the cutter, as Kiln OS v1.2.2.** Kiln OS v1.2.2 moves at
   the purge box at 5000 mm/s² at most (`_KILN_BOX_MOTION`), after layer shifts were reported after
   colour changes: the box is a mm or two from the end of Y's travel. The plugin's own moves there
