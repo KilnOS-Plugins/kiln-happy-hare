@@ -1,6 +1,6 @@
 # Happy Hare the release is built from (tools/build.sh)
 HH_REPO=https://github.com/KilnOS-Plugins/Happy-Hare.git
-HH_REF=v4.2.0-kiln.5
+HH_REF=v4.2.0-kiln.6
 # Klipper of the Kiln OS release tested with (tools/check.py: module names)
 KLIPPER_REPO=https://github.com/Klipper3d/klipper.git
-KLIPPER_REF=29d4ec2d6d840ee839333306003a400da186d41d
+KLIPPER_REF=9ef7a5b018ce7e5c35ea1a5f25ffe332d9bf9247
