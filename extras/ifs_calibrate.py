@@ -505,7 +505,9 @@ class IfsCalibrate:
         self._run("MMU_LOAD")
         self._expect("Loading slot %d" % (slot + 1,), 'filament_pos',
                      FILAMENT_LOADED)
-        self._run("_PURGE_BOX")
+        # Into the purge box the plugin's way (never X inside the box,
+        # Kiln's box limits when it has them)
+        self._run("_MMU_TO_BOX")
 
     def _gear_slot(self, slot, i, n):
         base, span = float(i) / n, 1. / n
