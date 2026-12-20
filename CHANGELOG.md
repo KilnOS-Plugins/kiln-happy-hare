@@ -3,7 +3,7 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
-## Unreleased
+## v4.2.0.6 (2026-12-20)
 
 - **Not together with AFC.** The plugin now lists the `afc` plugin (afc-kiln) as a conflict. AFC
   has Kiln's IFS driver do its loads, unloads and swaps, and this plugin turns that driver off, so
