@@ -6,6 +6,6 @@
   "url": "https://github.com/KilnOS-Plugins/kiln-happy-hare",
   "requires_os": "1.5",
   "requires": [],
-  "conflicts": [],
+  "conflicts": ["afc"],
   "owns_ifs": true
 }

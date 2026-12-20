@@ -3,6 +3,14 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
+## Unreleased
+
+- **Not together with AFC.** The plugin now lists the `afc` plugin (afc-kiln) as a conflict. AFC
+  has Kiln's IFS driver do its loads, unloads and swaps, and this plugin turns that driver off, so
+  with both on AFC's `IFS_SWAP` ran Happy Hare's tool change instead. Kiln OS now skips whichever
+  of the two comes later in `plugins.cfg` and says why at Klipper start; `DISABLE_PLUGIN` the one
+  you don't use.
+
 ## v4.2.0.5 (2026-12-18)
 
 - **Starts on Kiln OS v1.3.** Kiln OS v1.3 carries Klipper v0.14, whose `cartesian_stepper_alloc`

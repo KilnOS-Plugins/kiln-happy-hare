@@ -37,6 +37,10 @@ AD5X IFS on Kiln OS, in place of Kiln's own `[ifs]` driver.
 - The IFS on Klipper firmware (Settings > Devices > IFS firmware, or
   `ad5x-mcu flash-ifs`). `ENABLE_PLUGIN` refuses the plugin unless the IFS
   answered as Klipper at this boot.
+- Not the `afc` plugin (afc-kiln) at the same time: AFC hands its loads,
+  unloads and swaps to Kiln's IFS driver, which this plugin turns off.
+  Kiln OS skips whichever of the two comes later in `plugins.cfg`, with a
+  warning.
 
 ## Install
 
