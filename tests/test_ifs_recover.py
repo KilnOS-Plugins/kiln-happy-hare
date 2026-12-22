@@ -216,6 +216,17 @@ class Recover(unittest.TestCase):
                                 first=first)
                         self.assertFalse(sim.hot)
 
+    def test_held_strand_before_one_not_in_its_gear(self):
+        # printer 2, 2026-12-22, second run: T0 not in its gear, T3 held
+        sim = Sim(PARKED, PARKED, None, GEARS + 8., slack=12.)
+        sim.gone.add(0)
+        got = run(sim)
+        self.assertEqual(got[1:], ['parked', 'empty', 'parked'])
+        self.assertIn("push it in", got[0])
+        self.assertEqual(sim.cutcount, 1)
+        self.assertFalse(any("Slot 1" in m and "pulling" in m
+                             for m in sim.log), sim.log)
+
     def test_saved_slot_wrong(self):
         self.ok(Sim(PARKED, SENSOR + 6, PARKED, PARKED), *['parked'] * 4,
                 first=3)

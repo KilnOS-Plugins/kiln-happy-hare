@@ -1,6 +1,6 @@
 # IFS_RECOVER: every strand back to a known position
 
-`plugin/extras/ifs_recover.py`; simulated in `tests/test_ifs_recover.py`, not yet run on a printer. For the AD5X IFS under this plugin (Happy Hare v4.2.0-kiln.6).
+`plugin/extras/ifs_recover.py`; simulated in `tests/test_ifs_recover.py`, run on an AD5X 2026-12-22 (a strand held in the head: freed cold, two slots parked, one not in its gear named; 5:30). For the AD5X IFS under this plugin (Happy Hare v4.2.0-kiln.6).
 
 ## Why: printer 1, 2026-12-22
 

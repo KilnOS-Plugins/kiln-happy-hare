@@ -49,6 +49,7 @@ class Slot:
         self.n = n
         self.name = "slot %d (T%d)" % (n + 1, n)
         self.follows = False    # its wheel follows its gear
+        self.held = False       # it moved, then something stopped it
         self.cleared = False    # its end is out of the 4-to-1
         self.slip = 0.          # mm the extruder's gears slipped on it
         self.damaged = False
@@ -65,6 +66,7 @@ class Recovery:
         self.slots = [Slot(n) for n in range(NUM_SLOTS)]
         self.only = set(range(NUM_SLOTS)) if only is None else set(only)
         self.first = first
+        self.was_cut = False
 
     # Moves, watched on the slot's wheel
     def _move(self, slot, mm, motor='gear'):
@@ -154,7 +156,11 @@ class Recovery:
                 return
             slot.cleared = why == 'limit'
             slot.follows = slot.cleared
-        todo = self._by_first(s for s in self.filled if not s.follows)
+            slot.held = not slot.cleared
+        # One that stopped partway first: one that never moved may just not
+        # be in its gear
+        todo = sorted(self._by_first(s for s in self.filled if not s.follows),
+                      key=lambda s: not s.held)
         while todo:
             slot = todo.pop(0)
             other = self._free(slot)
@@ -189,9 +195,11 @@ class Recovery:
         self.rig.move(SLIPS * STEP, 'gear')
         _, why = self._pull(slot, FREE_PULL, until_clear=True)
         if why != 'clear':
-            self.rig.say("%s: cutting it, then pulling with the extruder"
-                         % (slot.title(),))
-            self.rig.cut()
+            self.rig.say("%s: pulling with the extruder too%s" % (
+                slot.title(), "" if self.was_cut else ", after a cut"))
+            if not self.was_cut:    # whichever strand is at the blade
+                self.rig.cut()
+                self.was_cut = True
             self.rig.select(slot.n)
             moved = self._move(slot, -STEP, 'both')
             for other in self.filled:
