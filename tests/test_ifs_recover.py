@@ -23,11 +23,15 @@ class Sim:
     """ends: each slot's end (None: empty). gone: slots whose gear lost it"""
 
     def __init__(self, *ends, piece=False, bad_homes=0, cam_off=0,
-                 spool_held=(), cuts=True, frees_hot=True):
+                 spool_held=(), cuts=True, frees_hot=True, slack=0.):
         self.ends = list(ends) + [None] * (4 - len(ends))
         self.piece, self.bad_homes, self.cam_off = piece, bad_homes, cam_off
         self.spool_held, self.cuts = spool_held, cuts
         self.frees_hot = frees_hot
+        # What a strand held at its end still moves at the gear: the slack
+        # in its tube, now pushed all the way forward
+        self.slack = slack
+        self.taken = [0.] * 4
         self.frozen = {n for n, e in enumerate(self.ends)
                        if e is not None and e > BLADE}
         self.turned = [0.] * 4
@@ -106,7 +110,12 @@ class Sim:
             return
         end = self.ends[n]
         if held(n) or n in self.spool_held or end > GEARS:
-            return      # the gear slips: the extruder or the plug holds it
+            # The gear takes up the slack, then slips: the extruder or the
+            # plug holds the end
+            new = max(-self.slack, min(0., self.taken[n] + mm))
+            self.turned[n] += abs(new - self.taken[n])
+            self.taken[n] = new
+            return
         self._shift(n, mm)
 
     def feed_to_head(self, mm):
@@ -194,6 +203,18 @@ class Recover(unittest.TestCase):
                 with self.subTest(a=a, b=b):
                     self.ok(Sim(float(a), PARKED, float(b), None), 'parked',
                             'parked', 'parked', 'empty')
+
+    def test_slack_in_the_tube_is_not_a_free_strand(self):
+        # printer 2, 2026-12-22: T1 held in the extruder, the nudge only took
+        # up its slack
+        for slack in (6., 12., 25., 60.):
+            for end in (GEARS + 4., BLADE, NOZZLE):
+                for first in (None, 1, 3):
+                    with self.subTest(slack=slack, end=end, first=first):
+                        sim = Sim(PARKED, end, None, PARKED, slack=slack)
+                        self.ok(sim, 'parked', 'parked', 'empty', 'parked',
+                                first=first)
+                        self.assertFalse(sim.hot)
 
     def test_saved_slot_wrong(self):
         self.ok(Sim(PARKED, SENSOR + 6, PARKED, PARKED), *['parked'] * 4,

@@ -142,7 +142,8 @@ class Recovery:
             return
         self.rig.say("Filament in the toolhead: finding which slot's")
         for slot in self._by_first(s for s in self.filled if s.follows):
-            # It follows its gear, so the head isn't holding it
+            # It may be free, or held with some slack in its tube: only
+            # the whole pull tells
             self.rig.select(slot.n)
             _, why = self._pull(slot, CLEAR, until_clear=True)
             if why == 'clear':
@@ -152,6 +153,7 @@ class Recovery:
                 slot.cleared = True
                 return
             slot.cleared = why == 'limit'
+            slot.follows = slot.cleared
         todo = self._by_first(s for s in self.filled if not s.follows)
         while todo:
             slot = todo.pop(0)

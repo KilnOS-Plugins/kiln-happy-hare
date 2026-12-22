@@ -51,7 +51,8 @@ sensor event suspended while it runs.
    selector is off. No wheel at all: home once more, then stop and say the gear moves nothing, unless
    only one or two slots are filled and the toolhead sees filament (both may simply be held there).
 2. **Empty the toolhead,** when its sensor sees filament. First each strand that follows its gear is
-   pulled back until the sensor clears: the head doesn't hold it. Then those that don't follow:
+   pulled back until the sensor clears. One that stops before 130 mm only had slack in its tube: the
+   head holds it. Then those that are held:
    - the gear alone, up to 40 mm;
    - cut, then gear and extruder, up to 65 mm (the blade is 43 mm below the sensor). If another
      slot's wheel turns, that is the one in the extruder: go on with it;
