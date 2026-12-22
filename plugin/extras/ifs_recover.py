@@ -9,6 +9,9 @@
 #   3. every strand back, clear of the 4-to-1
 #   4. one at a time: forward to the toolhead sensor, back to the park spot
 #
+# All four wheels are watched all the way: one that turns while another slot
+# is selected means the selector is off, or a hand moved that strand.
+#
 # docs/recovery-design.md has the reasons. Recovery is the routine; Rig is
 # what it does to the printer (tests/test_ifs_recover.py has a simulated one).
 #
@@ -38,6 +41,8 @@ HOT_PULL = 120.      # then back: the nozzle is 85 mm below the sensor
 FEED = 50.           # step 4, pieces of the feed to the sensor
 TO_WHEEL = 60.       # the feed an end behind the wheel may need to reach it
 DAMAGED = 20.        # mm the extruder's gears may slip on a strand
+ASTRAY = 16.         # mm of gear moves turning another slot's wheel instead
+MOVED = 5.           # mm a parked strand's wheel may turn
 
 
 class RecoverError(Exception):
@@ -67,13 +72,36 @@ class Recovery:
         self.only = set(range(NUM_SLOTS)) if only is None else set(only)
         self.first = first
         self.was_cut = False
+        self.astray = (None, 0.)
+        self.parked_at = {}     # slot: its wheel, when it was parked
+        self.proven = False     # prove_gear() has its own say on the selector
 
-    # Moves, watched on the slot's wheel
+    # Moves, watched on every wheel
     def _move(self, slot, mm, motor='gear'):
         before = self.rig.wheels()
         self.rig.move(mm, motor)
         after = self.rig.wheels()
-        return [abs(a - b) for a, b in zip(after, before)]
+        moved = [abs(a - b) for a, b in zip(after, before)]
+        if motor == 'gear':     # the extruder may well hold another's
+            self._watch(slot, mm, moved)
+        return moved
+
+    def _watch(self, slot, mm, moved):
+        """The gear moved the selected slot by mm: stop when it is another
+        slot's strand that keeps moving instead"""
+        mm = abs(mm)
+        others = [n for n in range(NUM_SLOTS)
+                  if n != slot.n and moved[n] >= mm * FOLLOW]
+        if mm < 1. or moved[slot.n] >= mm * FOLLOW or not others:
+            self.astray = (None, 0.)
+            return
+        who, total = self.astray
+        total = mm + (total if who == (slot.n, others[0]) else 0.)
+        self.astray = ((slot.n, others[0]), total)
+        if total >= ASTRAY and self.proven:
+            raise RecoverError(
+                "The selector is off: it was sent to slot %d and slot %d's"
+                " filament moved" % (slot.n + 1, others[0] + 1))
 
     def _pull(self, slot, limit, motor='gear', until_clear=False):
         """Back in STEP pieces for at most limit mm, until the wheel stops
@@ -122,6 +150,7 @@ class Recovery:
             self.rig.home()
             wrong = self._nudge_all()
             if wrong is None and any(s.follows for s in self.filled):
+                self.proven = True
                 return
         if wrong is not None:
             raise RecoverError(
@@ -134,6 +163,7 @@ class Recovery:
                 "The IFS gear isn't moving any filament (%s). The rollers are"
                 " open: check that each strand sits in its slot, and the"
                 " selector" % (", ".join(s.name for s in self.filled),))
+        self.proven = True
 
     # 2. The toolhead
     def _by_first(self, slots):
@@ -250,9 +280,11 @@ class Recovery:
         fed = still = 0.
         turned = False
         while fed < limit:
-            before = self.rig.wheels()[slot.n]
+            before = self.rig.wheels()
             mm, seen = self.rig.feed_to_head(min(FEED, limit - fed))
-            wheel = abs(self.rig.wheels()[slot.n] - before)
+            moved = [abs(a - b) for a, b in zip(self.rig.wheels(), before)]
+            wheel = moved[slot.n]
+            self._watch(slot, mm, moved)
             fed += mm
             if seen:
                 self.rig.move(-PARK, 'gear')
@@ -281,8 +313,9 @@ class Recovery:
                        "the gear doesn't move it: push it in again")
         return False
 
-    def park_all(self):
-        todo = [s for s in self.filled if not s.result and s.n in self.only]
+    def park_all(self, slots=None):
+        todo = [s for s in slots or self.filled
+                if not s.result and s.n in self.only]
         for again in (True, False):
             missed = []
             for slot in todo:
@@ -291,12 +324,37 @@ class Recovery:
                 slot.result = None
                 if self._locate(slot):
                     slot.result = 'parked'
+                    self.parked_at[slot.n] = self.rig.wheels()[slot.n]
                     self.rig.parked(slot.n)
                 else:
                     missed.append(slot)
             todo = missed
             if not again or not todo:
                 break
+
+    def _moved_since(self):
+        wheels = self.rig.wheels()
+        return [s for s in self.filled if s.result == 'parked'
+                and abs(wheels[s.n] - self.parked_at[s.n]) >= MOVED]
+
+    def check_parked(self):
+        """A strand that moved after it was parked: once more, clear of the
+        4-to-1 first"""
+        moved = self._moved_since()
+        if not moved:
+            return
+        for slot in moved:
+            self.rig.say("%s moved after it was parked: parking it again" % (
+                slot.title(),))
+            slot.result = None
+            self.rig.unparked(slot.n)
+            self.rig.select(slot.n)
+            self._pull(slot, CLEAR)
+        self.park_all(moved)
+        for slot in self._moved_since():
+            slot.result = ("it keeps moving while other slots are parked. Is"
+                           " something pulling on it?")
+            self.rig.unparked(slot.n)
 
     def run(self):
         self.filled = [s for s in self.slots if self.rig.inlet(s.n)]
@@ -313,6 +371,7 @@ class Recovery:
         self.empty_head()
         self.clear_combiner()
         self.park_all()
+        self.check_parked()
         return self.slots
 
 
@@ -388,6 +447,9 @@ class Rig:
 
     def parked(self, n):
         self.mmu.set_gate_parked_at_toolhead(n, True)
+
+    def unparked(self, n):
+        self.mmu.set_gate_parked_at_toolhead(n, False)
 
 
 class IfsRecover:

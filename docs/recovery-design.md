@@ -64,11 +64,25 @@ sensor event suspended while it runs.
    wheel never turned stays where it is: its end is already behind the wheel.
 4. **Park each strand,** one at a time: forward in 50 mm pieces until the toolhead sensor sees it, the
    wheel following, then 70 mm back. One that stops on the way is pulled back and tried again last.
+   Then any parked strand whose wheel has turned since is parked again, once.
 5. **Report** each slot; tool unknown, nothing loaded, materials untouched. `LOAD=n` then loads it.
+
+All four wheels are watched at every gear move. Another slot's wheel turning in place of the selected
+one's, for 16 mm, stops the routine: the selector is off.
 
 Every pull is watched in 8 mm pieces and ends after two that the wheel doesn't follow; the gear then
 gives those 16 mm back. That is what keeps an end that has left the wheel in its gear: 16 mm is well
 under the gear to wheel distance.
+
+## Which way a wheel turned
+
+One hall sensor reads the same for either direction, so its reading alone can't tell. What can: the
+last gear move had a known direction, so it is known whether the reading rises or falls going forward
+from where the wheel stands. Tested on printer 2 (2026-12-22) with 46 slow gear moves of 3 to 30 mm:
+told right wherever the wheel stood more than 12 % away from the top or bottom of its wave, which was a
+bit over half of the time, and not to be told at all within that. It is the direction a movement
+starts in; a reversal on the way isn't seen. On printer 1 the three slots not in use read 0.0 mm while
+printing.
 
 ## Knowing sooner
 
@@ -80,8 +94,9 @@ The routine is the repair. These keep it from being needed, most useful first:
    use after power-up.
 3. **Stop slipping early:** an unload whose wheel doesn't follow for 10-20 mm stops there.
 4. **Grip test after each home,** on one slot. It would have caught today's bad home in 5 s.
-5. **A wheel that turns while its gear is idle** means a hand moved the strand: drop that slot's
-   "parked" mark. The next load then looks for it from further back.
+5. **A wheel that turns while its gear is idle** means a hand moved the strand (done:
+   `plugin/extras/ifs_watch.py`): a notice. The "parked" mark stays: with it Happy Hare looks for the
+   strand further back; without it, it would feed the tube's length blind.
 6. **`MMU_RECOVER` keeps the materials.**
 7. An unload or load error offers a **Recover** button that runs `IFS_RECOVER`.
 

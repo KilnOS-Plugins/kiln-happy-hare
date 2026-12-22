@@ -10,6 +10,13 @@ What changed for people using the plugin. A release's notes on GitHub come from 
   on each slot's wheel that the gear really moves its filament, empties the toolhead, clears the
   4-to-1 and parks the slots one by one off the toolhead sensor. Cold, unless `HEAT=1` lets it heat to
   free a stuck strand. It ends with a line for each slot, and names what needs a hand.
+- **A notice when a parked slot's filament moves without the IFS moving it.** Each slot's hall wheel
+  is watched whether or not the slot is selected. Pull on a parked strand and the console and the
+  screen say so: "Slot 2 (T1): its filament moved about 40 mm back without the IFS moving it. It isn't
+  at its parked position any more." It says which way when that can be told: one hall sensor only shows
+  a direction against the last gear move, and not when the wheel stands at the top or bottom of its
+  wave. `IFS_RECOVER` watches all four wheels too, and parks a strand again that moved while the others
+  were done.
 - **Filament errors on the screen say what happened and what to do.** "Slot 1 (T0): the filament
   didn't feed in. Push it into the slot until the rollers pull it" instead of "Gate 0: the encoder saw
   no movement after feeding 57.7mm". Happy Hare's own wording stays in `mmu.log`.

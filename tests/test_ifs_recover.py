@@ -23,11 +23,16 @@ class Sim:
     """ends: each slot's end (None: empty). gone: slots whose gear lost it"""
 
     def __init__(self, *ends, piece=False, bad_homes=0, cam_off=0,
-                 spool_held=(), cuts=True, frees_hot=True, slack=0.):
+                 spool_held=(), cuts=True, frees_hot=True, slack=0.,
+                 hand=None, slips_at=None):
         self.ends = list(ends) + [None] * (4 - len(ends))
         self.piece, self.bad_homes, self.cam_off = piece, bad_homes, cam_off
         self.spool_held, self.cuts = spool_held, cuts
         self.frees_hot = frees_hot
+        # (slot, mm, times): a hand moves that strand each time another slot
+        # is fed after it was parked; slips_at: the selection from which the
+        # cam is a slot off
+        self.hand, self.slips_at, self.selects = hand, slips_at, 0
         # What a strand held at its end still moves at the gear: the slack
         # in its tube, now pushed all the way forward
         self.slack = slack
@@ -63,6 +68,9 @@ class Sim:
 
     def select(self, n):
         self.sel = n
+        self.selects += 1
+        if self.selects == self.slips_at:
+            self.cam_off = 1
 
     def _gripped(self):
         if self.homes <= self.bad_homes:
@@ -119,6 +127,11 @@ class Sim:
         self._shift(n, mm)
 
     def feed_to_head(self, mm):
+        if self.hand and self.hand[2] and self.hand[0] in self.park \
+                and self.sel != self.hand[0]:
+            n, by, times = self.hand
+            self.hand = (n, by, times - 1)
+            self._shift(n, by)
         if self.head():
             return 0., True
         n = self._gripped()
@@ -142,6 +155,9 @@ class Sim:
 
     def parked(self, n):
         self.park.add(n)
+
+    def unparked(self, n):
+        self.park.discard(n)
 
 
 def run(sim, **kw):
@@ -275,6 +291,33 @@ class Recover(unittest.TestCase):
     def test_cam_one_slot_off(self):
         with self.assertRaisesRegex(ir.RecoverError, "selector is off"):
             run(Sim(PARKED, PARKED, PARKED, PARKED, cam_off=1))
+
+    def test_selector_slips_on_the_way(self):
+        # Selections 1-4 are the nudges; from a later one the cam is off
+        for at in (5, 6, 7, 9, 10):
+            with self.subTest(at=at):
+                sim = Sim(PARKED, PARKED, PARKED, PARKED, slips_at=at)
+                with self.assertRaisesRegex(ir.RecoverError,
+                                            "selector is off"):
+                    run(sim)
+                self.assertEqual(sim.gone, set())
+
+    def test_moved_by_hand_after_it_was_parked(self):
+        for by in (-200., -40., -8., 8., 25.):
+            with self.subTest(by=by):
+                sim = Sim(PARKED, PARKED, PARKED, PARKED, hand=(0, by, 1))
+                self.ok(sim, *['parked'] * 4)
+                self.assertTrue(any("moved after" in m for m in sim.log))
+                self.assertEqual(sim.park, {0, 1, 2, 3})
+
+    def test_keeps_being_moved(self):
+        sim = Sim(PARKED, PARKED, PARKED, PARKED)
+        r = ir.Recovery(sim)
+        moved = r._moved_since
+        r._moved_since = lambda: (sim._shift(0, -40.), moved())[1]
+        r.run()
+        self.assertIn("keeps moving", r.slots[0].result)
+        self.assertNotIn(0, sim.park)
 
     def test_spool_held(self):
         got = self.ok(Sim(PARKED, PARKED, PARKED, PARKED, spool_held=(2,)),
