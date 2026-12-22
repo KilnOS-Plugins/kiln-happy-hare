@@ -10,6 +10,9 @@ What changed for people using the plugin. A release's notes on GitHub come from 
   on each slot's wheel that the gear really moves its filament, empties the toolhead, clears the
   4-to-1 and parks the slots one by one off the toolhead sensor. Cold, unless `HEAT=1` lets it heat to
   free a stuck strand. It ends with a line for each slot, and names what needs a hand.
+- **Filament errors on the screen say what happened and what to do.** "Slot 1 (T0): the filament
+  didn't feed in. Push it into the slot until the rollers pull it" instead of "Gate 0: the encoder saw
+  no movement after feeding 57.7mm". Happy Hare's own wording stays in `mmu.log`.
 - **A print no longer starts with the wrong filament.** When `PRINT_START`'s first load failed, Happy
   Hare reported it, but the start went on: heating, probing and printing with whatever was in the
   nozzle. It now stops there.

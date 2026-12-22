@@ -47,12 +47,15 @@ class RecoverError(Exception):
 class Slot:
     def __init__(self, n):
         self.n = n
-        self.name = "slot %d" % (n + 1,)
+        self.name = "slot %d (T%d)" % (n + 1, n)
         self.follows = False    # its wheel follows its gear
         self.cleared = False    # its end is out of the 4-to-1
         self.slip = 0.          # mm the extruder's gears slipped on it
         self.damaged = False
         self.result = None      # parked, empty, or what is wrong
+
+    def title(self):
+        return self.name[0].upper() + self.name[1:]
 
 
 class Recovery:
@@ -163,14 +166,14 @@ class Recovery:
         held = [s for s in self.filled if not s.follows]
         if not held:
             raise RecoverError(
-                "A loose piece of filament is in the toolhead: every slot's"
-                " strand is out of it. Take the tube off the top of the"
-                " toolhead and pull the piece out, then IFS_RECOVER again")
+                "A loose piece of filament is in the toolhead. No slot's"
+                " filament is. Take the tube off the top of the toolhead,"
+                " pull the piece out, then run IFS_RECOVER again")
         raise RecoverError(
             "%s won't come out of the toolhead. %sBy hand: take the tube off"
             " the top of the toolhead, pull the strand back, cut its end"
             " clean, then IFS_RECOVER again" % (
-                " or ".join(s.name for s in held).capitalize(),
+                " or ".join(s.title() for s in held),
                 "" if self.heat else "IFS_RECOVER HEAT=1 tries it with the"
                 " nozzle hot. "))
 
@@ -179,13 +182,13 @@ class Recovery:
         that one's; else None"""
         self.rig.select(slot.n)
         self.rig.say("%s: pulling it out of the toolhead" % (
-            slot.name.capitalize(),))
+            slot.title(),))
         # Forward first: an end barely past its gear stays in it
         self.rig.move(SLIPS * STEP, 'gear')
         _, why = self._pull(slot, FREE_PULL, until_clear=True)
         if why != 'clear':
             self.rig.say("%s: cutting it, then pulling with the extruder"
-                         % (slot.name.capitalize(),))
+                         % (slot.title(),))
             self.rig.cut()
             self.rig.select(slot.n)
             moved = self._move(slot, -STEP, 'both')
@@ -195,7 +198,7 @@ class Recovery:
             _, why = self._pull(slot, CUT_PULL, 'both', until_clear=True)
         if why != 'clear' and self.heat:
             self.rig.say("%s: heating the nozzle to free it" % (
-                slot.name.capitalize(),))
+                slot.title(),))
             self.rig.heat(slot.n)
             self.rig.select(slot.n)
             self.rig.move(HOT_PUSH, 'both')
@@ -246,7 +249,7 @@ class Recovery:
                 if self.rig.head():
                     raise RecoverError(
                         "%s went to the toolhead but the sensor didn't clear"
-                        " %.0f mm back" % (slot.name.capitalize(), PARK))
+                        " %.0f mm back" % (slot.title(), PARK))
                 return True
             if wheel >= mm * FOLLOW:
                 turned = True
@@ -274,7 +277,7 @@ class Recovery:
             missed = []
             for slot in todo:
                 self.rig.say("%s: to the toolhead sensor and back" % (
-                    slot.name.capitalize(),))
+                    slot.title(),))
                 slot.result = None
                 if self._locate(slot):
                     slot.result = 'parked'
@@ -443,14 +446,16 @@ class IfsRecover:
         with contextlib.suppress(Exception):
             mmu.selector().filament_release()
         material = mmu.gate_maps.gate_material
-        report = ["IFS_RECOVER: " + (error or "done")]
+        # The error itself is raised below: say it once
+        report = ["IFS_RECOVER: " + ("stopped" if error else "done")]
         for s in recovery.slots:
-            report.append("  Slot %d%s: %s" % (
-                s.n + 1, " (%s)" % material[s.n] if material[s.n] else "",
+            report.append("  %s%s: %s" % (
+                s.title(),
+                " " + material[s.n] if material[s.n] else "",
                 s.result or "not reached"))
         gcmd.respond_info("\n".join(report))
         if error is not None:
-            raise gcmd.error("IFS_RECOVER: " + error)
+            raise gcmd.error(error)
         if load is not None:
             if recovery.slots[load].result != 'parked':
                 raise gcmd.error("IFS_RECOVER: slot %d isn't ready to load"
