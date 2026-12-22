@@ -3,6 +3,17 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
+## Unreleased
+
+- **`IFS_RECOVER`: every slot's filament back to a known position.** For when a load or unload has
+  failed, a strand was moved by hand, or the saved positions are wrong. It homes the selector, checks
+  on each slot's wheel that the gear really moves its filament, empties the toolhead, clears the
+  4-to-1 and parks the slots one by one off the toolhead sensor. Cold, unless `HEAT=1` lets it heat to
+  free a stuck strand. It ends with a line for each slot, and names what needs a hand.
+- **A print no longer starts with the wrong filament.** When `PRINT_START`'s first load failed, Happy
+  Hare reported it, but the start went on: heating, probing and printing with whatever was in the
+  nozzle. It now stops there.
+
 ## v4.2.0.6 (2026-12-20)
 
 - **Not together with AFC.** The plugin now lists the `afc` plugin (afc-kiln) as a conflict. AFC
