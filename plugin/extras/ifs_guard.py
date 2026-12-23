@@ -22,6 +22,10 @@ SLOT = 10.24        # mm of selector travel from slot to slot
 TURN = 4 * SLOT     # the cam goes round: slot 4, home, slot 1
 OFF = 2 * SLOT      # away from the endstop before looking for it again
 TOLERANCE = 1.5     # mm; a slot is wrong from SLOT / 2
+# s after Klipper is ready until Happy Hare starts up and homes (its own: 2.5).
+# Moonraker and the screens ask for everything in those first seconds; on an
+# AD5X one answer took 0.31 s in the middle of the homing: "Timer too close"
+BOOT_DELAY = 15.
 NOT_HOMED = ("The IFS isn't homed, so it doesn't move. IFS_HOME homes it"
              " (filament can stay loaded)")
 
@@ -53,6 +57,7 @@ class IfsGuard:
             return
         hh = sys.modules[type(self.mmu).__module__]
         self.error = hh.MmuError
+        hh.BOOT_DELAY = BOOT_DELAY      # read at klippy:ready
         self.guard(self.mmu.mmu_unit(0).selector,
                    {id(d): d for d in map(self.mmu.drive, range(NUM_SLOTS))}
                    .values(), hh.DRIVE_GEAR_SYNCED_TO_EXTRUDER)

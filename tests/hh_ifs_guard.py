@@ -27,6 +27,10 @@ class Guarded(base.OnHappyHare):
         self.guard._connect()
         self.selector = self.mmu.mmu_unit(0).selector
 
+    def test_boot_waits(self):
+        hh = sys.modules[type(self.mmu).__module__]
+        self.assertEqual(hh.BOOT_DELAY, ifs_guard.BOOT_DELAY)
+
     def test_refuses_then_homes(self):
         self.selector._session_homed = False
         gear = self.mmu.drive().mmu_gear_stepper

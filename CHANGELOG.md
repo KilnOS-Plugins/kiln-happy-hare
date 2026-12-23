@@ -8,7 +8,9 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 - **The IFS doesn't move until it is homed, and the homing is checked.** After each start the selector
   homes, then turns once round to see that its home position comes back at the right place. Without
   that the gear and the selector refuse to move, and a print doesn't start. New: `IFS_HOME` homes with
-  filament loaded, which Happy Hare's `MMU_HOME` refuses.
+  filament loaded, which Happy Hare's `MMU_HOME` refuses. It now homes 15 s after Klipper starts instead
+  of 2.5: right at the start the screens' first requests could stall Klipper in the middle of it
+  ("Timer too close").
 - **A print stops when another slot's filament moves.** Every slot's wheel is watched during a print. If
   one that isn't printing moves 1 mm in all, the print pauses and the screen names the slot. On one
   printer the wrong slot's strand had been pushed into the 4-to-1 and jammed the printing one.
