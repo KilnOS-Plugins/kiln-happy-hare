@@ -5,12 +5,19 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 
 ## Unreleased
 
+- **The IFS doesn't move until it is homed, and the homing is checked.** After each start the selector
+  homes, then turns once round to see that its home position comes back at the right place. Without
+  that the gear and the selector refuse to move, and a print doesn't start. New: `IFS_HOME` homes with
+  filament loaded, which Happy Hare's `MMU_HOME` refuses.
+- **A print stops when another slot's filament moves.** Every slot's wheel is watched during a print. If
+  one that isn't printing moves 1 mm in all, the print pauses and the screen names the slot. On one
+  printer the wrong slot's strand had been pushed into the 4-to-1 and jammed the printing one.
 - **`IFS_RECOVER`: every slot's filament back to a known position.** For when a load or unload has
   failed, a strand was moved by hand, or the saved positions are wrong. It homes the selector, checks
   on each slot's wheel that the gear really moves its filament, empties the toolhead, clears the
   4-to-1 and parks the slots one by one off the toolhead sensor. Cold, unless `HEAT=1` lets it heat to
   free a stuck strand. It ends with a line for each slot, and names what needs a hand.
-- **A notice when a parked slot's filament moves without the IFS moving it.** Each slot's hall wheel
+- **An error when a parked slot's filament moves without the IFS moving it.** Each slot's hall wheel
   is watched whether or not the slot is selected. Pull on a parked strand and the console and the
   screen say so: "Slot 2 (T1): its filament moved about 40 mm back without the IFS moving it. It isn't
   at its parked position any more." It says which way when that can be told: one hall sensor only shows

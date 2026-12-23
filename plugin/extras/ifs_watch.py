@@ -14,11 +14,19 @@
 # there it is unknown, and the notice doesn't say. It is the direction the
 # movement began in. tests/hh_ifs_watch.py plays a recording of 46 moves.
 #
+# During a print a strand that isn't the printing one has no business moving at
+# all: STRAY mm in total, however slowly, stops the print. That is a selector
+# on the wrong slot (its gear pushes the strand into the 4-to-1, where it blocks
+# the printing one), strands caught in each other, or a hand. In 11 h of prints
+# on printer 1 the idle wheels showed 0.0 mm; the strand that jammed one on
+# 2026-12-23 had moved 1.1 mm.
+#
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 
 NUM_SLOTS = 4
 NOTICE = 5.         # mm in one go; the wheel resolves about 0.3
+STRAY = 1.          # mm in all during a print, by a slot that isn't printing
 STILL = 2.          # s without movement: it ended
 SETTLE = 1.         # s after a gear move the strand may still give a little
 POLL = .5
@@ -34,7 +42,7 @@ class Wheel:
     def __init__(self):
         self.ref = self.ref_gear = None     # the last reading RISE from before
         self.slope = 0          # going forward the reading 1: rises, -1: falls
-        self.mm = self.rest = None
+        self.mm = self.rest = self.base = None
         self.first = 0          # the first change since it stood, 1 or -1
         self.driven_at = -1e9
         self.moved_at = None
@@ -63,10 +71,18 @@ class Wheel:
             self.ref = v
         if self.mm is None or mm < self.mm or ours:     # or it was reset
             self.moved_at = None
+            self.base = mm
             self._stand(mm, v, lo, hi)
         elif mm > self.mm:
             self.moved_at = now
         self.mm = mm
+
+    def total(self):
+        """mm since the last restart(), or since something here moved it"""
+        return 0. if self.mm is None else self.mm - self.base
+
+    def restart(self):
+        self.base = self.mm
 
     def _stand(self, mm, v, lo, hi):
         self.rest, self.first = mm, 0
@@ -95,6 +111,7 @@ class IfsWatch:
         self.mmu = None
         self.gear_at = (None, 0.)
         self.failed = False
+        self.print_key = None
         self.printer.register_event_handler('klippy:ready', self._ready)
 
     def _ready(self):
@@ -140,17 +157,49 @@ class IfsWatch:
 
     def _poll(self, eventtime):
         now = self.mcu.estimated_print_time(eventtime)
+        if self._check_stray():
+            return eventtime + POLL
         for n, wheel in enumerate(self.wheels):
             seen = wheel.ended(now)
             if seen is not None:
                 self._notice(n, *seen)
         return eventtime + POLL
 
-    def _notice(self, n, mm, way):
+    def _parked(self, n):
+        # Pulled out, or never parked: there is no position to have lost, and
+        # filament may be on its way in
+        return self.mmu.gate_parked_at_toolhead[n] and \
+            self.mmu.sensor_manager.check_gate_sensor(
+                'mmu_entry', n) is not False
+
+    def _check_stray(self):
+        """True when a print was stopped for a strand that isn't printing"""
         mmu = self.mmu
-        # Pulled out, or never parked: there is no position to have lost
-        if not mmu.gate_parked_at_toolhead[n] or \
-                mmu.sensor_manager.check_gate_sensor('mmu_entry', n) is False:
+        key = (mmu.gate_selected if mmu.is_printing()
+               and not mmu.is_printer_paused() else None)
+        if key is None or key != self.print_key:
+            # A start, a resume or another slot: count from here
+            self.print_key = key
+            for wheel in self.wheels:
+                wheel.restart()
+            return False
+        for n, wheel in enumerate(self.wheels):
+            if n == key or wheel.total() < STRAY or not self._parked(n):
+                continue
+            mm = wheel.total()
+            self.print_key = None
+            self.moved[n] = {'mm': round(mm, 1), 'direction': 'unknown'}
+            logging.info("ifs_watch: slot %d moved %.1f mm while slot %d prints",
+                         n + 1, mm, key + 1)
+            msg = ("Slot %d (T%d): its filament moved while slot %d (T%d) is"
+                   " printing" % (n + 1, n, key + 1, key))
+            self.reactor.register_callback(
+                lambda e: self.gcode.run_script('MMU_PAUSE MSG="%s"' % (msg,)))
+            return True
+        return False
+
+    def _notice(self, n, mm, way):
+        if not self._parked(n):
             return
         before = self.moved[n]
         self.moved[n] = {'mm': round(mm + (before['mm'] if before else 0.)),
@@ -160,7 +209,7 @@ class IfsWatch:
                " IFS moving it. It isn't at its parked position any more."
                " IFS_RECOVER parks it again" % (
                    n + 1, n, mm, {1: " forward", -1: " back", 0: ""}[way]))
-        self.gcode.respond_info(msg)
+        self.gcode.respond_raw("!! " + msg)
         self.gcode.respond_raw("// action:notify " + msg)   # HelixScreen
 
 

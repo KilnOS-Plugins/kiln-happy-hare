@@ -56,6 +56,12 @@ class HhPrintStart:
         mmu = self.printer.lookup_object('mmu', None)
         if mmu is None or not mmu.is_enabled:
             return
+        guard = self.printer.lookup_object('ifs_guard', None)
+        if guard is not None:
+            try:
+                guard.ensure()      # homed and checked, or no print
+            except guard.error as e:
+                raise gcmd.error("PRINT_START: %s" % (e,))
         if mmu.tool_selected == tool and mmu.filament_pos == FILAMENT_POS_LOADED:
             return
         # Its error pauses the print (Happy Hare already has, usually); without this error the

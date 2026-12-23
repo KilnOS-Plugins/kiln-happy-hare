@@ -12,6 +12,12 @@ import re
 FIND = "IFS_RECOVER finds and parks every slot's filament"
 # (what Happy Hare says, what happened, what to do); {slot}: "Slot 1 (T0)"
 RULES = [
+    (r"its filament moved while slot \d+ .*is printing", None,
+     "The IFS may have the wrong slot, or two strands are caught in each"
+     " other. Pull that strand back by hand until it is out of the 4-to-1,"
+     " then IFS_HOME, then RESUME"),
+    (r"The IFS isn't homed", None,
+     "IFS_HOME homes it; the filament can stay loaded"),
     (r"encoder saw no movement",
      "{slot}: the filament didn't feed in",
      "Push it into the slot until the rollers pull it. If they turn without"
@@ -52,7 +58,8 @@ def plain(text, hint=None, selected=None):
     """(what happened, what to do) for Happy Hare's error text and hint"""
     for pattern, what, todo in RULES:
         if re.search(pattern, text):
-            return what.format(slot=slot_name(text, selected)), todo
+            return (text if what is None else
+                    what.format(slot=slot_name(text, selected))), todo
     out = []
     for part in (text, hint):
         for pattern, new in TERMS:
