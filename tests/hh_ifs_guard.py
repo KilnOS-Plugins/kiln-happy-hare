@@ -24,6 +24,8 @@ class Guarded(base.OnHappyHare):
         self.turns = []
         self.guard = ifs_guard.IfsGuard(base.Config(self.hh.printer))
         self.guard._check = lambda selector, cam: self.turns.append(1)
+        hh = sys.modules[type(self.mmu).__module__]
+        self.addCleanup(setattr, hh, 'BOOT_DELAY', hh.BOOT_DELAY)
         self.guard._connect()
         self.selector = self.mmu.mmu_unit(0).selector
 
