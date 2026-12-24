@@ -16,6 +16,12 @@ RULES = [
      "The IFS may have the wrong slot, or two strands are caught in each"
      " other. Pull that strand back by hand until it is out of the 4-to-1,"
      " then IFS_HOME, then RESUME"),
+    (r"Runout detected on", "{slot}: the filament ran out",
+     "Push new filament into the slot until it stops, then RESUME: the IFS"
+     " pulls it in behind what is left of the old"),
+    (r"Operation not possible. Filament is loaded",
+     "The slot can't load: the old filament is still in the tube",
+     "After a runout, push the new filament in and RESUME"),
     (r"The IFS isn't homed", None,
      "IFS_HOME homes it; the filament can stay loaded"),
     (r"encoder saw no movement",

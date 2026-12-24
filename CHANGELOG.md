@@ -5,6 +5,14 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 
 ## Unreleased
 
+- **When a spool runs out, the print goes on until the toolhead is empty.** It used to pause as soon as
+  the slot's inlet read empty, with about 60 cm still in the tube, and then neither a load ("Filament is
+  loaded") nor `RESUME` (a "clog/tangle" 20 mm later) got the new spool in. Now push the new filament
+  into the slot while the print goes on. When the toolhead runs dry the print pauses, the IFS feeds the
+  new filament to the nozzle, and the print resumes by itself. With no new spool in the slot it waits
+  for one. Prints that use several slots still pause at the inlet, since a tool change needs the old
+  strand in the slot's gear; there `RESUME` first feeds the new filament in behind the old. New:
+  `IFS_FEED` does that without resuming.
 - **The IFS doesn't move until it is homed, and the homing is checked.** After each start the selector
   homes, then turns once round to see that its home position comes back at the right place. Without
   that the gear and the selector refuse to move, and a print doesn't start. New: `IFS_HOME` homes with
