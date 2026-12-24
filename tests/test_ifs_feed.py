@@ -147,5 +147,47 @@ class OtherSlots(unittest.TestCase):
             self.assertFalse(self.one(b'T0\n', b'', line), line)
 
 
+class OneFeedAtATime(unittest.TestCase):
+    """2026-12-24, printer 1: a feed of 80 s, and 13 RESUMEs behind it"""
+    def poller(self, resume):
+        f = fd.IfsFeed.__new__(fd.IfsFeed)
+        f.slot, f.tail, f.failed, f.started = 0, True, False, False
+        self.callbacks = []
+        error = type('error', (Exception,), {})
+        ns = types.SimpleNamespace
+        f.printer = ns(command_error=error)
+        f.reactor = ns(monotonic=lambda: 0.,
+                       register_callback=self.callbacks.append)
+        f.mmu = ns(is_paused=lambda: True, sensor_manager=ns(
+            check_gate_sensor=lambda name, n: True))
+        f._waiting = lambda: f.slot
+        f._head = lambda: False
+        f.gcode = ns(run_script=lambda script: resume(f, error),
+                     respond_raw=lambda msg: None)
+        return f
+
+    def test_polls_during_a_feed(self):
+        def resume(f, error):
+            for _ in range(20):
+                f._poll(0.)
+        f = self.poller(resume)
+        f._poll(0.)
+        f._poll(0.)
+        self.assertEqual(len(self.callbacks), 1)
+        self.callbacks.pop()(0.)
+        self.assertEqual(self.callbacks, [])
+
+    def test_a_failed_feed_isnt_repeated(self):
+        def resume(f, error):
+            f._poll(0.)
+            raise error("doesn't follow")
+        f = self.poller(resume)
+        f._poll(0.)
+        self.callbacks.pop()(0.)
+        self.assertTrue(f.failed)
+        f._poll(0.)
+        self.assertEqual(self.callbacks, [])
+
+
 if __name__ == '__main__':
     unittest.main()

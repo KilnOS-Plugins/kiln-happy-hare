@@ -163,6 +163,9 @@ class IfsFeed:
         self.slot = None        # the slot that ran out, until one feeds
         self.tail = False       # printing on with what is left of it
         self.failed = False     # a feed on its own failed: RESUME tries again
+        self.started = False    # _from_poll hasn't returned: a feed takes a
+                                # minute or more, and a second RESUME would
+                                # wait behind it and run after it
         self.gcode.register_command('IFS_FEED', self.cmd_IFS_FEED,
                                     desc=self.cmd_IFS_FEED_help)
         self.printer.register_event_handler('klippy:connect', self._connect)
@@ -267,11 +270,13 @@ class IfsFeed:
         return True
 
     def _poll(self, eventtime):
-        if self.tail and self._waiting() is not None and self._head() is False:
+        if (self.tail and not self.started and self._waiting() is not None
+                and self._head() is False):
             printing = not self.mmu.is_paused()
             if printing or (not self.failed and self.mmu.sensor_manager
                             .check_gate_sensor('mmu_entry', self.slot)
                             is True):
+                self.started = True
                 self.reactor.register_callback(
                     lambda et: self._from_poll(printing))
                 return self.reactor.monotonic() + 5.
@@ -291,6 +296,8 @@ class IfsFeed:
         except Exception:
             self.failed = True
             logging.exception("ifs_feed")
+        finally:
+            self.started = False
 
     def get_status(self, eventtime):
         return {'waiting_slot': -1 if self.slot is None else self.slot,
