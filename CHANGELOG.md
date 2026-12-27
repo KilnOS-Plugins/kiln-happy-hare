@@ -3,11 +3,8 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
-## Unreleased
+## v4.2.0.8 (2026-12-27)
 
-- **`IFS_LOAD` loads the slot you ask for.** `IFS_LOAD CHANNEL=3` loaded whichever slot was selected at
-  the time, which could be another color. It now takes `CHANNEL=` or `SLOT=` (1-4), unloads another slot
-  first, and refuses anything that isn't a slot. Without either it loads the selected slot.
 - **When a spool runs out, the print goes on until the toolhead is empty.** It used to pause as soon as
   the slot's inlet read empty, with about 60 cm still in the tube, and then neither a load ("Filament is
   loaded") nor `RESUME` (a "clog/tangle" 20 mm later) got the new spool in. Now push the new filament
@@ -43,6 +40,12 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 - **A print no longer starts with the wrong filament.** When `PRINT_START`'s first load failed, Happy
   Hare reported it, but the start went on: heating, probing and printing with whatever was in the
   nozzle. It now stops there.
+
+## v4.2.0.7 (2026-12-27)
+
+- **`IFS_LOAD` loads the slot you ask for.** `IFS_LOAD CHANNEL=3` loaded whichever slot was selected at
+  the time, which could be another color. It now takes `CHANNEL=` or `SLOT=` (1-4), unloads another slot
+  first, and refuses anything that isn't a slot. Without either it loads the selected slot.
 
 ## v4.2.0.6 (2026-12-20)
 
