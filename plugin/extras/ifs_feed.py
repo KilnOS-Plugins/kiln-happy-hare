@@ -21,6 +21,8 @@
 #   2. the gear alone, until it takes the new end
 #   3. the gear alone, until the new end meets the old one
 #   4. extruder and gear: the wheel must follow
+# The two ends don't quite touch, so later in the print the toolhead's
+# sensor sees a gap: a short one doesn't pause.
 #
 # Feed is the routine; FeedRig is what it does to the printer
 # (tests/test_ifs_feed.py has a simulated one).
@@ -44,6 +46,8 @@ TAKE_TRIES = 40     # steps of the gear alone for it to take the new end:
 PROVE = 40.         # mm, the last check
 PURGE_SPEED = 4.    # mm/s through the nozzle
 POLL = .5           # s
+GAP = 6.            # mm between the old end and the new one that may pass the
+                    # toolhead sensor; the extruder's gears are 13 mm past it
 
 
 CHUNK = 32768       # bytes: some 40 ms on the AD5X
@@ -166,6 +170,8 @@ class IfsFeed:
         self.started = False    # _from_poll hasn't returned: a feed takes a
                                 # minute or more, and a second RESUME would
                                 # wait behind it and run after it
+        self.joined = None      # a gap may still come: its slot, and the
+                                # extruder's position when it must be through
         self.gcode.register_command('IFS_FEED', self.cmd_IFS_FEED,
                                     desc=self.cmd_IFS_FEED_help)
         self.printer.register_event_handler('klippy:connect', self._connect)
@@ -195,6 +201,7 @@ class IfsFeed:
         for n in range(ifs_recover.NUM_SLOTS):
             self._watch_inlet(n)
             self._watch_wheel(n)
+        self._watch_head()
         self.reactor.register_timer(self._poll, self.reactor.NOW)
 
     # Happy Hare pauses from these two before its own runout command runs, so
@@ -226,6 +233,43 @@ class IfsFeed:
                 return
             handler(reactor_eventtime, eventtime, generation)
         encoder._runout_event_handler = event
+
+    def _watch_head(self):
+        """Kiln's sensor pauses a print at once: not for the gap between two
+        ends"""
+        sensor = self.printer.lookup_object('filament_switch_sensor toolhead',
+                                            None)
+        helper = getattr(sensor, 'runout_helper', None)
+        handler = getattr(helper, '_runout_event_handler', None)
+        if handler is None:
+            return
+
+        def event(eventtime):
+            if self.joined is None:
+                return handler(eventtime)
+            start = self._extruded()
+            while self._gap_may_pass(start):
+                if self._head() is not False:
+                    self.joined = None
+                    helper.min_event_systime = (self.reactor.monotonic()
+                                                + helper.event_delay)
+                    return
+                self.reactor.pause(self.reactor.monotonic() + .1)
+            self.joined = None
+            handler(self.reactor.monotonic())
+        helper._runout_event_handler = event
+
+    def _extruded(self):
+        return self.printer.lookup_object('toolhead').get_position()[3]
+
+    def _gap_may_pass(self, start):
+        mmu = self.mmu
+        n, until = self.joined
+        at = self._extruded()
+        return (n == mmu.gate_selected
+                and mmu.filament_pos == FILAMENT_POS_LOADED
+                and mmu.is_in_print() and not mmu.is_paused()
+                and start < until and at - start < GAP)
 
     def _one_slot(self):
         """No other slot in the rest of the print file. Happy Hare's own
@@ -290,9 +334,8 @@ class IfsFeed:
                     self.gcode.run_script("PAUSE")
             elif self.tail and self.mmu.is_paused():
                 self.gcode.run_script("RESUME")
-        except self.printer.command_error as e:
-            self.failed = True
-            self.gcode.respond_raw("!! %s" % (e,))
+        except self.printer.command_error:
+            self.failed = True      # Klipper has shown the message
         except Exception:
             self.failed = True
             logging.exception("ifs_feed")
@@ -316,6 +359,7 @@ class IfsFeed:
 
     def _feed(self, gcmd, n):
         mmu = self.mmu
+        old_end = self._head() is True      # still before the sensor
         try:
             # The nozzle at the print's temperature, over the box as paused
             self.gcode.run_script_from_command("MMU_UNLOCK")
@@ -337,6 +381,9 @@ class IfsFeed:
             logging.exception("ifs_feed")
             raise gcmd.error("IFS_FEED stopped: %s" % (e,))
         self.slot, self.tail = None, False
+        if old_end:
+            self.joined = n, self._extruded() + FeedRig(
+                self.printer, self.gcode, mmu).tube(n) + 100.
         mmu.gate_maps.set_gate_status(n, ifs_recover.GATE_AVAILABLE)
 
     def cmd_RESUME(self, gcmd):

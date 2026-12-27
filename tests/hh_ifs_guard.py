@@ -48,6 +48,33 @@ class Guarded(base.OnHappyHare):
         self.assertTrue(self.guard.homed())
         gear.do_move(gear.get_mode_position() + 5., 10., 100.)
 
+    def start_unknown(self, gate):
+        """As at a start with the filament's position unknown, not homed"""
+        self.mmu.gate_selected = gate
+        self.mmu.set_filament_pos_state(-1)
+        self.selector._session_homed = False
+        del self.turns[:]
+        self.fil.history.clear()
+        self.mmu.recover_filament_pos(can_heat=False, message=True,
+                                      silent=True)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_fresh_install_start(self):
+        # A strand in every slot's tube, none in the toolhead, no slot known
+        for g in range(4):
+            self.hh.place_filament(g, position=self.sensor - 70.)
+        self.start_unknown(-1)
+        self.assertEqual(self.mmu.filament_pos, 0)      # unloaded
+        self.assertEqual([m for m in self.fil.history if m[1]], [])
+        self.assertEqual(self.turns, [])
+
+    def test_start_with_a_slot_known_homes_first(self):
+        self.hh.place_filament(1, position=self.sensor - 70.)
+        self.hh.run_gcode('MMU_SELECT GATE=1')
+        self.start_unknown(1)
+        self.assertEqual(self.turns, [1])
+        self.assertTrue(self.guard.homed())
+
     def test_homes_loaded_and_keeps_the_slot(self):
         self.hh.run_gcode('MMU_SELECT GATE=2')
         self.mmu.set_filament_pos_state(10)     # loaded

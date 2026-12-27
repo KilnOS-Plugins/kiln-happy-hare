@@ -11,7 +11,8 @@ What changed for people using the plugin. A release's notes on GitHub come from 
   into the slot while the print goes on. When the toolhead runs dry the print pauses, the IFS feeds the
   new filament to the nozzle, and the print resumes by itself. With no new spool in the slot it waits
   for one. Prints that use several slots still pause at the inlet, since a tool change needs the old
-  strand in the slot's gear; there `RESUME` first feeds the new filament in behind the old. New:
+  strand in the slot's gear; there `RESUME` first feeds the new filament in behind the old, and the small gap between the two
+  doesn't pause the print again when it reaches the toolhead. New:
   `IFS_FEED` does that without resuming.
 - **The IFS doesn't move until it is homed, and the homing is checked.** After each start the selector
   homes, then turns once round to see that its home position comes back at the right place. Without

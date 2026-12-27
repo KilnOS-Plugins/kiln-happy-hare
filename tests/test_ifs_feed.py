@@ -189,5 +189,54 @@ class OneFeedAtATime(unittest.TestCase):
         self.assertEqual(self.callbacks, [])
 
 
+class TheGapAtTheToolhead(unittest.TestCase):
+    """The new end follows some mm behind the old one: the toolhead's sensor
+    sees that too"""
+    def sensor(self, gap, joined=(0, 700.)):
+        ns = types.SimpleNamespace
+        f = fd.IfsFeed.__new__(fd.IfsFeed)
+        self.at = 100.
+        def pause(until):
+            self.at += .5
+        self.paused = []
+        self.helper = ns(_runout_event_handler=self.paused.append,
+                         min_event_systime=0., event_delay=3.)
+        objects = {
+            'filament_switch_sensor toolhead': ns(runout_helper=self.helper),
+            'toolhead': ns(get_position=lambda: [0., 0., 0., self.at])}
+        f.printer = ns(lookup_object=lambda name, default=None:
+                       objects.get(name, default))
+        f.reactor = ns(monotonic=lambda: 50., pause=pause)
+        f.mmu = ns(gate_selected=0, filament_pos=fd.FILAMENT_POS_LOADED,
+                   is_in_print=lambda: True, is_paused=lambda: False)
+        f._head = lambda: self.at >= 100. + gap
+        f.joined = joined
+        f._watch_head()
+        self.helper._runout_event_handler(50.)
+        return f
+
+    def test_a_short_gap_passes(self):
+        f = self.sensor(gap=2.)
+        self.assertEqual(self.paused, [])
+        self.assertIsNone(f.joined)
+        self.assertEqual(self.helper.min_event_systime, 53.)
+
+    def test_a_long_one_pauses(self):
+        f = self.sensor(gap=50.)
+        self.assertEqual(len(self.paused), 1)
+        self.assertLessEqual(self.at - 100., fd.GAP)
+        self.assertIsNone(f.joined)
+
+    def test_without_a_refill_it_pauses_at_once(self):
+        self.sensor(gap=2., joined=None)
+        self.assertEqual(self.paused, [50.])
+        self.assertEqual(self.at, 100.)
+
+    def test_long_after_the_refill_too(self):
+        self.sensor(gap=2., joined=(0, 90.))
+        self.assertEqual(len(self.paused), 1)
+        self.assertEqual(self.at, 100.)
+
+
 if __name__ == '__main__':
     unittest.main()

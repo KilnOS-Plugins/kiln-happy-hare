@@ -10,7 +10,8 @@
 # - Without that, the gear and the selector refuse to move.
 # - IFS_HOME homes with filament loaded (Happy Hare's MMU_HOME refuses that; on
 #   the IFS the cam only opens and closes rollers) and selects the same slot
-#   again. A print start does it by itself when it is due.
+#   again. A print start does it by itself when it is due, and so does Happy
+#   Hare's search for the filament at a start.
 # Which strand then really moves is extras/ifs_watch.py's to see.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
@@ -61,6 +62,24 @@ class IfsGuard:
         self.guard(self.mmu.mmu_unit(0).selector,
                    {id(d): d for d in map(self.mmu.drive, range(NUM_SLOTS))}
                    .values(), hh.DRIVE_GEAR_SYNCED_TO_EXTRUDER)
+        # At a start with the filament's position unknown Happy Hare looks for
+        # it before it homes, by moving it with the gear. Homed first, then.
+        # With no slot known either (a fresh install) the gear would only find
+        # the strand of whichever slot the cam grips, and there is one in every
+        # used slot: the toolhead's sensor says whether anything is loaded
+        recover = self.mmu.recover_filament_pos
+
+        def homed_recover(*args, **kwargs):
+            mmu = self.mmu
+            if mmu.gate_selected < 0 and mmu.sensor_manager.check_sensor(
+                    hh.SENSOR_TOOLHEAD) is False:
+                mmu.set_filament_pos_state(hh.FILAMENT_POS_UNLOADED,
+                                           silent=True)
+                return None
+            if not self.homing:
+                self.ensure()
+            return recover(*args, **kwargs)
+        self.mmu.recover_filament_pos = homed_recover
         self.gcode.register_command(
             'IFS_HOME', self.cmd_IFS_HOME,
             desc="Home the IFS selector and check it; filament can be loaded")
