@@ -5,6 +5,9 @@ What changed for people using the plugin. A release's notes on GitHub come from 
 
 ## Unreleased
 
+- **`IFS_LOAD` loads the slot you ask for.** `IFS_LOAD CHANNEL=3` loaded whichever slot was selected at
+  the time, which could be another color. It now takes `CHANNEL=` or `SLOT=` (1-4), unloads another slot
+  first, and refuses anything that isn't a slot. Without either it loads the selected slot.
 - **When a spool runs out, the print goes on until the toolhead is empty.** It used to pause as soon as
   the slot's inlet read empty, with about 60 cm still in the tube, and then neither a load ("Filament is
   loaded") nor `RESUME` (a "clog/tangle" 20 mm later) got the new spool in. Now push the new filament
