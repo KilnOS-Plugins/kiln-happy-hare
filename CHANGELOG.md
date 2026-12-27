@@ -3,6 +3,12 @@
 What changed for people using the plugin. A release's notes on GitHub come from its section here:
 `## vX.Y.Z.N (date)`.
 
+## v4.2.0.7 (2026-12-27)
+
+- **`IFS_LOAD` loads the slot you ask for.** `IFS_LOAD CHANNEL=3` loaded whichever slot was selected at
+  the time, which could be another color. It now takes `CHANNEL=` or `SLOT=` (1-4), unloads another slot
+  first, and refuses anything that isn't a slot. Without either it loads the selected slot.
+
 ## v4.2.0.6 (2026-12-20)
 
 - **Not together with AFC.** The plugin now lists the `afc` plugin (afc-kiln) as a conflict. AFC
